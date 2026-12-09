@@ -20,3 +20,29 @@ jobs:
     uses: se7enxweb/.github/.github/workflows/extension-ci.yml@main
     with:
       phpunit: true
+
+  # The tests against a real Valkey (tests/sevenxValkeyCacheIntegrationTest.php) need the redis extension and a server;
+  # the reusable workflow above provides neither, so they run here. PHPUnit comes from setup-php, no composer install.
+  valkey:
+    runs-on: ubuntu-latest
+    services:
+      valkey:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: redis
+          tools: phpunit:^11
+      - name: PHPUnit against Valkey
+        env:
+          VALKEY_TEST_HOST: 127.0.0.1
+        run: phpunit --no-coverage -c phpunit.xml.dist
