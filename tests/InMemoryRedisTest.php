@@ -52,6 +52,21 @@ class InMemoryRedisTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 0, $r->eval( $script, array( 'i', 100 ), 1 ) );
     }
 
+    public function testTheTtlScriptComparesSecondsAndThePttlScriptMilliseconds()
+    {
+        $r = new InMemoryRedis();
+        $byTtl = "local t = redis.call('ttl', KEYS[1]) if t < tonumber(ARGV[1]) then return redis.call('expire', KEYS[1], ARGV[1]) end return 0";
+        $byPttl = "local t = redis.call('pttl', KEYS[1]) if t < tonumber(ARGV[1]) * 1000 then return redis.call('expire', KEYS[1], ARGV[1]) end return 0";
+        $r->setEx( 'i', 60, '1' );
+        $r->advance( 0.6 );
+
+        $this->assertSame( 59400, $r->pttl( 'i' ) );
+        $this->assertSame( 0, $r->eval( $byTtl, array( 'i', 60 ), 1 ), 'whole seconds: 60 is not less than 60' );
+        $this->assertSame( 1, $r->eval( $byPttl, array( 'i', 60 ), 1 ) );
+        $this->assertSame( 60000, $r->pttl( 'i' ) );
+        $this->assertSame( -2, $r->pttl( 'missing' ) );
+    }
+
     public function testCompareAndDeleteScript()
     {
         $r = new InMemoryRedis();

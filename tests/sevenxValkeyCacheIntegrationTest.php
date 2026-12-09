@@ -117,7 +117,7 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
     public function testAShortEntryAfterALongOneKeepsTheIndexAliveWithExpireGt()
     {
         $info = $this->redis->info( 'server' );
-        if ( !sevenxValkeyCacheBlock::versionSupportsExpireGt( isset( $info['redis_version'] ) ? $info['redis_version'] : '' ) )
+        if ( !sevenxValkeyCacheBlock::versionSupportsExpireGt( isset( $info['redis_version'] ) ? $info['redis_version'] : '', phpversion( 'redis' ) ) )
             $this->markTestSkipped( 'the server does not support EXPIRE ... GT' );
         $this->shortAfterLong( $this->block() );
     }

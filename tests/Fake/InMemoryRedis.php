@@ -54,15 +54,19 @@ class InMemoryRedis
                 $value = $this->peek( $keys[0], 'string' );
                 return ( $value !== null && $value === $args[0] ) ? $this->del( $keys[0] ) : 0;
             } );
-        // the fallback for a server without EXPIRE GT: sets a TTL only when it is longer than the current one
+        // the fallback for a server without EXPIRE GT: sets a TTL only when it is longer than the current one. A script
+        // that reads TTL compares whole seconds, one that reads PTTL milliseconds, as the real commands do.
         $this->registerScript(
             function ( $script ) {
                 $s = strtolower( $script );
-                return strpos( $s, "redis.call('ttl'" ) !== false && strpos( $s, "redis.call('expire'" ) !== false;
+                return preg_match( "/redis\\.call\\('p?ttl'/", $s ) === 1 && strpos( $s, "redis.call('expire'" ) !== false;
             },
-            function ( array $keys, array $args ) {
-                $ttl = $this->ttl( $keys[0] );
-                if ( $ttl < (int) $args[0] )
+            function ( array $keys, array $args, $script ) {
+                if ( strpos( strtolower( $script ), "redis.call('pttl'" ) !== false )
+                    $raise = $this->pttl( $keys[0] ) < (int) $args[0] * 1000;
+                else
+                    $raise = $this->ttl( $keys[0] ) < (int) $args[0];
+                if ( $raise )
                     return $this->expire( $keys[0], (int) $args[0] ) ? 1 : 0;
                 return 0;
             } );
@@ -93,7 +97,8 @@ class InMemoryRedis
     }
 
     /**
-     * Teaches eval() a script: $match( $scriptText ) says whether it is that script, $run( $keys, $args ) is its effect.
+     * Teaches eval() a script: $match( $scriptText ) says whether it is that script, $run( $keys, $args, $scriptText ) is
+     * its effect.
      */
     public function registerScript( $match, $run )
     {
@@ -439,6 +444,16 @@ class InMemoryRedis
         return true;
     }
 
+    /** Milliseconds left, -1 without a TTL, -2 without the key. */
+    public function pttl( $key )
+    {
+        $this->enter( 'pttl', func_get_args() );
+        if ( !$this->live( $key ) )
+            return -2;
+        $e = $this->data[$key]['expires'];
+        return $e === null ? -1 : (int) round( ( $e - $this->now() ) * 1000 );
+    }
+
     /** Seconds left, -1 without a TTL, -2 without the key. */
     public function ttl( $key )
     {
@@ -486,7 +501,7 @@ class InMemoryRedis
         $argv = array_slice( $args, $numKeys );
         foreach ( $this->scripts as $s )
             if ( call_user_func( $s['match'], $script ) )
-                return call_user_func( $s['run'], $keys, $argv );
+                return call_user_func( $s['run'], $keys, $argv, $script );
         throw new RedisException( 'ERR the fake does not know this script' );
     }
 

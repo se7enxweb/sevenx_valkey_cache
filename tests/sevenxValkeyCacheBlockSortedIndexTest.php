@@ -54,14 +54,23 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
 
     public static function serverModes()
     {
-        return array( 'EXPIRE GT' => array( true ), 'Lua fallback (before 7.0)' => array( false ) );
+        return array(
+            'EXPIRE GT' => array( true, '6.3.0' ),
+            'Lua fallback, server before 7.0' => array( false, '6.3.0' ),
+            'Lua fallback, phpredis before 6.0' => array( true, '5.3.7' ),
+        );
+    }
+
+    private function serverMode( $expireGt, $phpredis, array $settings = array() )
+    {
+        $this->redis->setExpireGtSupported( $expireGt );
+        return $this->block( $settings + array( 'phpredisVersion' => $phpredis ) );
     }
 
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
-    public function testAShortEntryWrittenLaterDoesNotShortenTheIndex( $expireGt )
+    public function testAShortEntryWrittenLaterDoesNotShortenTheIndex( $expireGt, $phpredis )
     {
-        $this->redis->setExpireGtSupported( $expireGt );
-        $block = $this->block();
+        $block = $this->serverMode( $expireGt, $phpredis );
 
         $block->put( 'a', 'A', 3600, 0, 5 );
         $this->assertSame( 3600, $this->redis->ttl( 'test:zidx:node:5' ), 'a new index gets the TTL of its first entry' );
@@ -72,10 +81,9 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
     }
 
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
-    public function testALongerEntryWrittenLaterExtendsTheIndex( $expireGt )
+    public function testALongerEntryWrittenLaterExtendsTheIndex( $expireGt, $phpredis )
     {
-        $this->redis->setExpireGtSupported( $expireGt );
-        $block = $this->block();
+        $block = $this->serverMode( $expireGt, $phpredis );
 
         $block->put( 'b', 'B', 60, 7, 0 );
         $block->put( 'a', 'A', 3600, 7, 0 );
@@ -84,10 +92,9 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
     }
 
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
-    public function testShortEntryAfterLongEntry( $expireGt )
+    public function testShortEntryAfterLongEntry( $expireGt, $phpredis )
     {
-        $this->redis->setExpireGtSupported( $expireGt );
-        $block = $this->block( array( 'localCache' => false ) );
+        $block = $this->serverMode( $expireGt, $phpredis, array( 'localCache' => false ) );
         $block->put( 'a', 'A', 3600, 0, 5 );
         $block->put( 'b', 'B', 60, 0, 5 );
 
@@ -99,20 +106,27 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
     }
 
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
-    public function testBusyNodeKeepsNoMemberExpiredBeforeTheLastWrite( $expireGt )
+    public function testBusyNodeKeepsNoMemberExpiredBeforeTheLastWrite( $expireGt, $phpredis )
     {
-        $this->redis->setExpireGtSupported( $expireGt );
-        $block = $this->block();
+        $block = $this->serverMode( $expireGt, $phpredis );
 
+        // a write every 31 s of entries that live 60 s: each write finds the one of two writes ago expired
+        $previousWrite = null;
         for ( $i = 0; $i < 20; $i++ )
         {
             $block->put( 'variant ' . $i, 'x', 60, 9, 5 );
             foreach ( array( 'test:zidx:node:5', 'test:zidx:subtree:9' ) as $index )
             {
-                $this->assertSame( array(), $this->redis->zRangeByScore( $index, '-inf', '(' . $this->redis->now() ),
-                                   "$index after write $i" );
-                $this->assertLessThanOrEqual( 2, $this->redis->zCard( $index ) );
+                $this->assertNotFalse( $this->redis->zScore( $index, $block->cacheKeysToKey( 'variant ' . $i ) ),
+                                       "$index lists the entry just written" );
+                $this->assertGreaterThanOrEqual( 1, $this->redis->zCard( $index ) );
+                if ( $previousWrite !== null )
+                    $this->assertSame( array(), $this->redis->zRangeByScore( $index, '-inf', '(' . $previousWrite ),
+                                       "$index after write $i holds a member expired before the previous write" );
+                // this write, the one before, and the one before that while within the prune grace (expired 2 s ago)
+                $this->assertLessThanOrEqual( 3, $this->redis->zCard( $index ) );
             }
+            $previousWrite = $this->redis->now();
             $this->redis->advance( 31 );
         }
     }
@@ -192,27 +206,110 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 120, $redis->ttl( 'test:zidx:node:9' ) );
     }
 
-    public function testAFailingVersionQuerySwitchesTheCacheOff()
+    public function testAFailingVersionQueryUsesTheScriptAndKeepsTheCacheOn()
     {
-        $errors = array();
-        $block = $this->block( array( 'logger' => function ( $m ) use ( &$errors ) { $errors[] = $m; } ) );
+        $block = $this->block();
         $this->redis->failOnCommand( 'info' );
+
+        $this->assertTrue( $block->put( 'k', 'x', 120, 0, 9 ) );
+        $this->assertTrue( $block->put( 'l', 'x', 120, 0, 9 ) );
+
+        $this->assertTrue( $block->isEnabled() );
+        $this->assertCount( 1, $this->redis->callsTo( 'info' ), 'asked once per request, also when it failed' );
+        $this->assertCount( 2, $this->redis->callsTo( 'eval' ) );
+        $this->assertSame( array(), $this->expiresWithAMode( $this->redis ) );
+        $this->assertSame( 120, $this->redis->ttl( 'test:zidx:node:9' ) );
+    }
+
+    public function testAnOldPhpredisNeverSendsExpireWithAMode()
+    {
+        // phpredis before 6.0 has no mode argument to expire() and throws ArgumentCountError on one
+        $block = $this->block( array( 'phpredisVersion' => '5.3.7' ) );
+
+        $this->assertTrue( $block->put( 'k', 'x', 120, 7, 9 ) );
+
+        $this->assertSame( array(), $this->expiresWithAMode( $this->redis ) );
+        $this->assertCount( 2, $this->redis->callsTo( 'eval' ) );
+    }
+
+    /** @return array name => array( the command whose pipeline slot comes back false ) */
+    public static function failingSlots()
+    {
+        return array( 'ZADD' => array( 'zadd' ), 'ZREMRANGEBYSCORE' => array( 'zremrangebyscore' ), 'EVAL' => array( 'eval' ) );
+    }
+
+    #[PHPUnit\Framework\Attributes\DataProvider( 'failingSlots' )]
+    public function testAFailedIndexCommandInThePipelineSwitchesOff( $command )
+    {
+        // phpredis reports an error reply inside a pipeline as false in that command's slot, without an exception
+        $redis = new class extends InMemoryRedis {
+            public $failing = '';
+            public function zAdd( $key ) { $r = parent::zAdd( ...func_get_args() ); return $this->failing === 'zadd' ? false : $r; }
+            public function zRemRangeByScore( $key, $min, $max ) { $r = parent::zRemRangeByScore( $key, $min, $max ); return $this->failing === 'zremrangebyscore' ? false : $r; }
+            public function eval( $script, $args = array(), $numKeys = 0 ) { $r = parent::eval( $script, $args, $numKeys ); return $this->failing === 'eval' ? false : $r; }
+        };
+        $redis->failing = $command;
+        $redis->setExpireGtSupported( false );
+        $errors = array();
+        $block = $this->block( array( 'logger' => function ( $m ) use ( &$errors ) { $errors[] = $m; } ), $redis );
 
         $this->assertFalse( $block->put( 'k', 'x', 120, 0, 9 ) );
 
         $this->assertFalse( $block->isEnabled() );
         $this->assertCount( 1, $errors );
+    }
+
+    public function testTheScriptComparesMillisecondsSoTheIndexNeverDiesBeforeAnEntry()
+    {
+        // whole seconds would read 59.4 s left as 60 and leave the index 0.6 s short of the second entry
+        $this->redis->setExpireGtSupported( false );
+        $block = $this->block();
+        $block->put( 'a', 'A', 60, 0, 5 );
+        $this->redis->advance( 0.6 );
+        $block->put( 'b', 'B', 60, 0, 5 );
+
+        $this->assertGreaterThanOrEqual( $this->redis->pttl( $block->cacheKeysToKey( 'b' ) ), $this->redis->pttl( 'test:zidx:node:5' ) );
+    }
+
+    public function testThePruneLeavesAGraceForClockSkew()
+    {
+        $block = $this->block();
+        $block->put( 'long', 'L', 3600, 0, 5 );
+        $block->put( 'a', 'A', 60, 0, 5 );
+        $this->redis->advance( 61 );
+        $block->put( 'b', 'B', 60, 0, 5 );
+        $this->assertCount( 3, $this->redis->zRangeByScore( 'test:zidx:node:5', '-inf', '+inf' ), 'expired 1 s ago: within the grace' );
+
+        $this->redis->advance( 10 );
+        $block->put( 'c', 'C', 60, 0, 5 );
+        $this->assertSame( array( $block->cacheKeysToKey( 'b' ), $block->cacheKeysToKey( 'c' ), $block->cacheKeysToKey( 'long' ) ),
+                           $this->redis->zRangeByScore( 'test:zidx:node:5', '-inf', '+inf' ) );
+    }
+
+    public function testThePurgeDeletesEveryMemberEvenOneWhoseScoreLooksExpired()
+    {
+        // the web server's clock may run ahead of the cache server's: an entry the index calls expired may still live
+        $block = $this->block( array( 'localCache' => false ) );
+        $this->redis->zAdd( 'test:zidx:node:5', $this->redis->now() - 30, 'test:skewed' );
+        $this->redis->set( 'test:skewed', 'still alive on the server' );
+
+        $this->assertTrue( $block->purgeByNode( 5 ) );
+
         $this->assertSame( array(), $this->redis->keys() );
     }
 
     public function testVersionsThatKnowExpireGt()
     {
-        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '7.0.0' ) );
-        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '7.2.4' ) );
-        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1' ) );
-        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '6.2.14' ) );
-        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '' ) );
-        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( 'unknown' ) );
+        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '7.0.0', '6.0.0' ) );
+        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '7.2.4', '6.3.0' ) );
+        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1', '6.0.2' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '6.2.14', '6.3.0' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '', '6.3.0' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( 'unknown', '6.3.0' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1', '5.3.7' ), 'phpredis before 6.0' );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1', '6.0.0RC1' ), 'a release candidate' );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1', false ), 'no redis extension' );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1', '' ) );
     }
 
     public function testNoMetaKeyIsWritten()

@@ -64,14 +64,24 @@ class sevenxValkeyCacheBlock
     private $logger = null;
     /** @var callable|null returns the current time in seconds (tests); null: microtime() */
     private $clock = null;
-    /** Whether the primary knows EXPIRE ... GT (Redis 7.0 and later, Valkey); null until asked, once per request */
+    /** Whether EXPIRE ... GT can be sent (server 7.0 or later, phpredis 6.0 or later); null until asked, once per request */
     private $expireGt = null;
+    /** @var string|false|null the phpredis version (tests); null: phpversion( 'redis' ) */
+    private $phpredisVersion = null;
 
     /**
-     * Raises the TTL of KEYS[1] to ARGV[1] seconds unless it already lives longer: EXPIRE ... GT for a server older
-     * than 7.0. A key without a TTL (ttl -1, a freshly created index) gets one.
+     * Raises the TTL of KEYS[1] to ARGV[1] seconds unless it already lives longer: EXPIRE ... GT where that cannot be
+     * sent. Compares milliseconds: TTL rounds to whole seconds and could leave the index short of its newest entry. A key
+     * without a TTL (-1, a freshly created index) gets one.
      */
-    const SCRIPT_EXPIRE_GT = "local t = redis.call('ttl', KEYS[1]) if t < tonumber(ARGV[1]) then return redis.call('expire', KEYS[1], ARGV[1]) end return 0";
+    const SCRIPT_EXPIRE_GT = "local t = redis.call('pttl', KEYS[1]) if t < tonumber(ARGV[1]) * 1000 then return redis.call('expire', KEYS[1], ARGV[1]) end return 0";
+
+    /**
+     * Seconds an index member is kept past the expiry of its entry. The score comes from this host's clock, the entry
+     * expires by the cache server's: the grace keeps a member listed while a server clock a few seconds behind still
+     * holds the entry. Must stay well below the interval between two writes for a node to keep its index small.
+     */
+    const INDEX_PRUNE_GRACE = 5;
 
     /**
      * Request-scoped in-memory cache to avoid repeated Redis round-trips.
@@ -203,7 +213,8 @@ class sevenxValkeyCacheBlock
      *                        'prefetchMaxKeys', 'maxRetries', 'retryDelay' (microseconds), 'prefixes' (what
      *                        installationPrefixes() returns; default: the own prefix only), 'logger' (callable
      *                        taking the message of each logged error; default: eZDebug), 'clock' (callable returning
-     *                        the current time in seconds; default: microtime())
+     *                        the current time in seconds; default: microtime()), 'phpredisVersion' (default: that
+     *                        of the loaded redis extension, or '6.0.0' without one: the stand-in has no such limit)
      * @return sevenxValkeyCacheBlock
      */
     public static function forTests( $redis, array $settings = array() )
@@ -225,6 +236,8 @@ class sevenxValkeyCacheBlock
             $block->retryDelay = (int) $settings['retryDelay'];
         $block->logger = isset( $settings['logger'] ) ? $settings['logger'] : null;
         $block->clock = isset( $settings['clock'] ) ? $settings['clock'] : null;
+        $block->phpredisVersion = array_key_exists( 'phpredisVersion', $settings ) ? $settings['phpredisVersion']
+                                : ( phpversion( 'redis' ) ?: '6.0.0' );
         $block->installationPrefixes = isset( $settings['prefixes'] ) ? $settings['prefixes'] : array( $block->prefix );
         return $block;
     }
@@ -271,9 +284,10 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * Whether the primary supports EXPIRE ... GT, from the redis_version of INFO server (Valkey reports a compatible
-     * one), asked once per request. A reply without a readable version counts as an old server: the Lua fallback works
-     * everywhere. Unguarded: call() wraps it.
+     * Whether EXPIRE ... GT can be sent: the redis_version of INFO server (Valkey reports a compatible one) and the
+     * phpredis version, asked once per request. Anything unknown means no, and the Lua fallback, which works
+     * everywhere, is used. A failing INFO does not switch the cache off: a server may have the command disabled, and a
+     * connection that is really gone fails on the next command anyway.
      *
      * @return bool
      */
@@ -281,24 +295,40 @@ class sevenxValkeyCacheBlock
     {
         if ( $this->expireGt === null )
         {
-            $info = $this->redis->info( 'server' );
-            $version = ( is_array( $info ) && isset( $info['redis_version'] ) ) ? (string) $info['redis_version'] : '';
-            $this->expireGt = self::versionSupportsExpireGt( $version );
+            $version = '';
+            try
+            {
+                $info = $this->redis->info( 'server' );
+                if ( is_array( $info ) && isset( $info['redis_version'] ) )
+                    $version = (string) $info['redis_version'];
+            }
+            catch ( \Throwable $e )
+            {
+                $version = '';
+            }
+            $phpredis = $this->phpredisVersion !== null ? $this->phpredisVersion : phpversion( 'redis' );
+            $this->expireGt = self::versionSupportsExpireGt( $version, $phpredis );
         }
         return $this->expireGt;
     }
 
     /**
-     * Whether a server of this redis_version knows EXPIRE ... GT (pure): 7.0 and later; false for an unreadable one.
+     * Whether EXPIRE ... GT can be sent (pure): the server knows it from 7.0, and phpredis takes the mode argument
+     * of expire() from 6.0 (an older one throws ArgumentCountError). False when either version is unreadable.
      *
-     * @param string $version
+     * @param string $serverVersion redis_version of INFO server
+     * @param string|false $phpredisVersion phpversion( 'redis' )
      * @return bool
      */
-    public static function versionSupportsExpireGt( $version )
+    public static function versionSupportsExpireGt( $serverVersion, $phpredisVersion )
     {
-        if ( !preg_match( '/^(\d+)\.(\d+)/', trim( (string) $version ) ) )
-            return false;
-        return version_compare( trim( (string) $version ), '7.0.0', '>=' );
+        foreach ( array( array( $serverVersion, '7.0.0' ), array( $phpredisVersion, '6.0.0' ) ) as $check )
+        {
+            $version = trim( (string) $check[0] );
+            if ( !preg_match( '/^\d+\.\d+/', $version ) || version_compare( $version, $check[1], '<' ) )
+                return false;
+        }
+        return true;
     }
 
     public function isEnabled()
@@ -459,30 +489,43 @@ class sevenxValkeyCacheBlock
             // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
             $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
 
+            // positions in the results of the commands whose false means an error reply
+            $checked = array();
+            $slot = 0;
             foreach ( $indexes as $indexKey )
             {
-                // Scored by the moment the entry expires: members past it are dropped here and never read again.
+                // Scored by the moment the entry expires: members past it (and the grace) are dropped here.
                 $pipe->zAdd( $indexKey, $now + $ttl, $key );
-                $pipe->zRemRangeByScore( $indexKey, '-inf', (string) $now );
+                $checked[] = $slot++;
+                $pipe->zRemRangeByScore( $indexKey, '-inf', (string) ( $now - self::INDEX_PRUNE_GRACE ) );
+                $checked[] = $slot++;
                 // The index lives as long as its longest-lived entry: a shorter TTL written later must not cut it.
                 if ( $expireGt )
                 {
-                    // GT never sets a TTL on a key without one (that counts as infinite), so NX gives a new index its first
+                    // GT never sets a TTL on a key without one (that counts as infinite), so NX gives a new index its
+                    // first. Their false also means "not changed", so it cannot be told from an error and is not checked.
                     $pipe->expire( $indexKey, $ttl, 'NX' );
                     $pipe->expire( $indexKey, $ttl, 'GT' );
+                    $slot += 2;
                 }
                 else
                 {
                     $pipe->eval( self::SCRIPT_EXPIRE_GT, array( $indexKey, $ttl ), 1 );
+                    $checked[] = $slot++;
                 }
             }
 
             $pipe->setEx( $key, $ttl, $content );
+            $checked[] = $slot++;
             $pipe->del( $lockKey );
+            $slot++;
             $results = $pipe->exec();
-            // exec() returns false, or a list whose entry for SETEX (the second to last) is false, when the write failed
-            if ( !is_array( $results ) || count( $results ) < 2 || $results[count( $results ) - 2] === false )
+            // exec() returns false, or one reply per command with false in the slot of one that got an error reply
+            if ( !is_array( $results ) || count( $results ) !== $slot )
                 throw new RedisException( 'The pipeline did not complete' );
+            foreach ( $checked as $i )
+                if ( !array_key_exists( $i, $results ) || $results[$i] === false )
+                    throw new RedisException( 'The pipeline did not complete' );
             return true;
         }, false );
 
@@ -575,10 +618,13 @@ class sevenxValkeyCacheBlock
         return $done;
     }
 
-    /** Purges every entry an index lists that has not expired yet, then the index. Unguarded: call() wraps it. */
+    /**
+     * Purges every entry an index lists, then the index. Every member, also those the score calls expired: this host's
+     * clock may run ahead of the server's, and deleting an expired key costs nothing. Unguarded: call() wraps it.
+     */
     private function purgeIndex( $indexKey )
     {
-        $keys = $this->redis->zRangeByScore( $indexKey, (string) $this->now(), '+inf' );
+        $keys = $this->redis->zRangeByScore( $indexKey, '-inf', '+inf' );
         if ( is_array( $keys ) )
         {
             foreach ( $keys as $key )
