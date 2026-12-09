@@ -26,7 +26,9 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
 
     private function block( array $settings = array() )
     {
-        return sevenxValkeyCacheBlock::forTests( $this->redis, $settings + array( 'logger' => function ( $m ) { $this->errors[] = $m; } ) );
+        $redis = $this->redis;
+        return sevenxValkeyCacheBlock::forTests( $redis, $settings + array( 'logger' => function ( $m ) { $this->errors[] = $m; },
+                                                                            'clock' => function () use ( $redis ) { return $redis->now(); } ) );
     }
 
     /** Asserts that nothing reaches the server any more, whatever the cache is asked to do. */
@@ -170,7 +172,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
     public function testAFailingPrefetchMissesAndSwitchesOff()
     {
         $block = $this->block();
-        $this->redis->failOnCommand( 'scard' );
+        $this->redis->failOnCommand( 'zrangebyscore' );
 
         $this->assertFalse( $block->get( 'k', true, 0, 5 ) );
 
@@ -184,7 +186,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
         $block = $this->block();
         $block->put( 'a', 'x', null, 0, 5 );
         $this->redis->resetCalls();
-        $this->redis->failOnCommand( 'smembers' );
+        $this->redis->failOnCommand( 'zrangebyscore' );
 
         $this->assertFalse( $block->get( 'b', true, 0, 5 ) );
 
@@ -215,7 +217,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
     public function testPurgeByNodeNamesTheNodeWhenTheServerFails()
     {
         $block = $this->block();
-        $this->redis->failOnCommand( 'smembers' );
+        $this->redis->failOnCommand( 'zrangebyscore' );
 
         $this->assertFalse( $block->purgeByNode( 42 ) );
 
@@ -227,7 +229,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
     public function testPurgeBySubTreeNamesTheSubtreeWhenTheServerFails()
     {
         $block = $this->block();
-        $this->redis->failOnCommand( 'smembers' );
+        $this->redis->failOnCommand( 'zrangebyscore' );
 
         $this->assertFalse( $block->purgeBySubTree( 17 ) );
 
@@ -266,7 +268,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
         $block->put( 'a', 'x', null, 0, 5 );
         $block->put( 'b', 'y', null, 0, 5 );
         $this->redis->resetCalls();
-        $this->redis->failOnCall( 3 ); // smembers, then the first del of the first entry succeed; the second throws
+        $this->redis->failOnCall( 3 ); // zrangebyscore, then the first del of the first entry succeed; the second throws
 
         $this->assertFalse( $block->purgeByNode( 5 ) );
 

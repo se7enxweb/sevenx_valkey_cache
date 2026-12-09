@@ -1,7 +1,8 @@
 <?php
 /**
  * sevenxValkeyCacheBlock against a real Valkey or Redis: the miss that takes the generation lock, put, the hit, the
- * purge by node, the lock as a set-if-absent key, and EXPIRE with the GT option. The keys are written under a prefix of
+ * purge by node, the lock as a set-if-absent key, EXPIRE with the GT option, and an index that outlives a shorter
+ * entry written after a longer one. The keys are written under a prefix of
  * the test's own in the database VALKEY_TEST_DB (default 15) and removed at the end.
  *   VALKEY_TEST_HOST=127.0.0.1 [VALKEY_TEST_PORT=6379] [VALKEY_TEST_DB=15] phpunit tests/sevenxValkeyCacheIntegrationTest.php
  * Skipped without VALKEY_TEST_HOST or the PHP redis extension.
@@ -68,16 +69,16 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 'content', $block->get( 'page', false ) );
     }
 
-    public function testPurgeByNodeRemovesTheEntryItsMetaAndTheIndex()
+    public function testPurgeByNodeRemovesTheEntryAndTheIndex()
     {
         $block = $this->block();
         $key = $block->cacheKeysToKey( 'node view' );
-        $index = $this->base . 'idx:node:4563';
+        $index = $this->base . 'zidx:node:4563';
 
         $block->put( 'node view', 'content', null, 0, 4563 );
         $this->assertSame( 1, (int) $this->redis->exists( $key ) );
-        $this->assertSame( 1, (int) $this->redis->exists( $key . ':meta' ) );
-        $this->assertContains( $key, $this->redis->sMembers( $index ) );
+        $this->assertSame( 0, (int) $this->redis->exists( $key . ':meta' ) );
+        $this->assertContains( $key, $this->redis->zRangeByScore( $index, '-inf', '+inf' ) );
 
         $this->assertTrue( $block->purgeByNode( 4563 ) );
 
@@ -111,5 +112,54 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
 
         $this->assertSame( 0, (int) $this->redis->rawCommand( 'EXPIRE', $key, 50, 'GT' ) );
         $this->assertGreaterThan( 100, $this->redis->ttl( $key ) );
+    }
+
+    public function testAShortEntryAfterALongOneKeepsTheIndexAliveWithExpireGt()
+    {
+        $info = $this->redis->info( 'server' );
+        if ( !sevenxValkeyCacheBlock::versionSupportsExpireGt( isset( $info['redis_version'] ) ? $info['redis_version'] : '' ) )
+            $this->markTestSkipped( 'the server does not support EXPIRE ... GT' );
+        $this->shortAfterLong( $this->block() );
+    }
+
+    public function testAShortEntryAfterALongOneKeepsTheIndexAliveWithTheLuaFallback()
+    {
+        // the instance takes the server for an old one when INFO tells no version
+        $redis = $this->redis;
+        $old = new class( $redis ) {
+            private $r;
+            public function __construct( $r ) { $this->r = $r; }
+            public function info( $section = null ) { return array(); }
+            public function __call( $name, $args ) { return $this->r->$name( ...$args ); }
+        };
+        $this->shortAfterLong( sevenxValkeyCacheBlock::forTests( $old, array( 'prefix' => $this->base, 'localCache' => false ) ) );
+    }
+
+    public function testTheIndexWorksWithTheSerializerSwitchedOn()
+    {
+        $this->redis->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
+        try
+        {
+            $this->shortAfterLong( $this->block() );
+        }
+        finally
+        {
+            $this->redis->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE );
+        }
+    }
+
+    private function shortAfterLong( sevenxValkeyCacheBlock $block )
+    {
+        $index = $this->base . 'zidx:node:5';
+        $this->assertTrue( $block->put( 'long', 'A', 3600, 0, 5 ) );
+        $this->assertGreaterThan( 3590, $this->redis->ttl( $index ), 'a new index gets a TTL' );
+        $this->assertTrue( $block->put( 'short', 'B', 60, 0, 5 ) );
+
+        $this->assertGreaterThanOrEqual( 3540, $this->redis->ttl( $index ) );
+        $this->assertCount( 2, $this->redis->zRangeByScore( $index, '-inf', '+inf' ) );
+
+        $this->assertTrue( $block->purgeByNode( 5 ) );
+        $this->assertFalse( $block->get( 'long', false ) );
+        $this->assertSame( 0, (int) $this->redis->exists( $index ) );
     }
 }

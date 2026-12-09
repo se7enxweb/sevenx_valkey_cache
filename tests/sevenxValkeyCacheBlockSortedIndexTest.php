@@ -1,0 +1,259 @@
+<?php
+//
+// Sevenx Valkey Cache extension for Exponential
+// Copyright (C) 1998 - 2026 Exponential Foundation and 7x; All rights reserved. (https://se7enx.com)
+// GNU General Public License v2.0 (or any later version)
+//
+// The node and subtree indexes are sorted sets scored by the moment each entry expires. An index lives as long as its
+// longest-lived entry, whatever shorter entries are written after it (EXPIRE ... GT, or a Lua script on a server older
+// than 7.0), and the members whose entry has expired are dropped at the next write and never read. Run against the
+// in-memory connection fake with its clock.
+//
+
+if ( !class_exists( 'sevenxValkeyCacheBlock' ) )
+    require_once __DIR__ . '/../classes/sevenxvalkeycacheblock.php';
+require_once __DIR__ . '/Fake/InMemoryRedis.php';
+
+class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
+{
+    /** @var InMemoryRedis */
+    private $redis;
+    private $hadRequestTime;
+    private $requestTime;
+
+    protected function setUp(): void
+    {
+        $this->redis = new InMemoryRedis();
+        $this->hadRequestTime = array_key_exists( 'REQUEST_TIME_FLOAT', $_SERVER );
+        $this->requestTime = $this->hadRequestTime ? $_SERVER['REQUEST_TIME_FLOAT'] : null;
+        $_SERVER['REQUEST_TIME_FLOAT'] = 1000.5;
+    }
+
+    protected function tearDown(): void
+    {
+        if ( $this->hadRequestTime )
+            $_SERVER['REQUEST_TIME_FLOAT'] = $this->requestTime;
+        else
+            unset( $_SERVER['REQUEST_TIME_FLOAT'] );
+    }
+
+    private function block( array $settings = array(), $redis = null )
+    {
+        $redis = $redis ?: $this->redis;
+        return sevenxValkeyCacheBlock::forTests( $redis, $settings + array(
+            'clock' => function () use ( $redis ) { return $redis->now(); },
+            'logger' => function ( $m ) { throw new RuntimeException( 'unexpected error: ' . $m ); },
+        ) );
+    }
+
+    /** The EXPIRE commands sent with a mode (NX, GT): a server before 7.0 rejects them. */
+    private function expiresWithAMode( InMemoryRedis $redis )
+    {
+        return array_values( array_filter( $redis->callsTo( 'expire' ), function ( $c ) { return isset( $c[1][2] ); } ) );
+    }
+
+    public static function serverModes()
+    {
+        return array( 'EXPIRE GT' => array( true ), 'Lua fallback (before 7.0)' => array( false ) );
+    }
+
+    #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
+    public function testAShortEntryWrittenLaterDoesNotShortenTheIndex( $expireGt )
+    {
+        $this->redis->setExpireGtSupported( $expireGt );
+        $block = $this->block();
+
+        $block->put( 'a', 'A', 3600, 0, 5 );
+        $this->assertSame( 3600, $this->redis->ttl( 'test:zidx:node:5' ), 'a new index gets the TTL of its first entry' );
+        $this->redis->advance( 10 );
+        $block->put( 'b', 'B', 60, 0, 5 );
+
+        $this->assertGreaterThanOrEqual( 3540, $this->redis->ttl( 'test:zidx:node:5' ) );
+    }
+
+    #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
+    public function testALongerEntryWrittenLaterExtendsTheIndex( $expireGt )
+    {
+        $this->redis->setExpireGtSupported( $expireGt );
+        $block = $this->block();
+
+        $block->put( 'b', 'B', 60, 7, 0 );
+        $block->put( 'a', 'A', 3600, 7, 0 );
+
+        $this->assertSame( 3600, $this->redis->ttl( 'test:zidx:subtree:7' ) );
+    }
+
+    #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
+    public function testShortEntryAfterLongEntry( $expireGt )
+    {
+        $this->redis->setExpireGtSupported( $expireGt );
+        $block = $this->block( array( 'localCache' => false ) );
+        $block->put( 'a', 'A', 3600, 0, 5 );
+        $block->put( 'b', 'B', 60, 0, 5 );
+
+        $this->redis->advance( 120 );
+        $this->assertTrue( $block->purgeByNode( 5 ) );
+
+        $this->assertFalse( $block->get( 'a', false ) );
+        $this->assertSame( array(), $this->redis->keys() );
+    }
+
+    #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
+    public function testBusyNodeKeepsNoMemberExpiredBeforeTheLastWrite( $expireGt )
+    {
+        $this->redis->setExpireGtSupported( $expireGt );
+        $block = $this->block();
+
+        for ( $i = 0; $i < 20; $i++ )
+        {
+            $block->put( 'variant ' . $i, 'x', 60, 9, 5 );
+            foreach ( array( 'test:zidx:node:5', 'test:zidx:subtree:9' ) as $index )
+            {
+                $this->assertSame( array(), $this->redis->zRangeByScore( $index, '-inf', '(' . $this->redis->now() ),
+                                   "$index after write $i" );
+                $this->assertLessThanOrEqual( 2, $this->redis->zCard( $index ) );
+            }
+            $this->redis->advance( 31 );
+        }
+    }
+
+    public function testTheScoreIsTheMomentTheEntryExpires()
+    {
+        $block = $this->block();
+        $block->put( 'k', 'x', 120, 7, 9 );
+        $key = $block->cacheKeysToKey( 'k' );
+
+        $this->assertSame( 1000.0 + 120, $this->redis->zScore( 'test:zidx:node:9', $key ) );
+        $this->assertSame( 1000.0 + 120, $this->redis->zScore( 'test:zidx:subtree:7', $key ) );
+    }
+
+    public function testWithExpireGtTheTtlIsSetWithNxAndGtAndNoScript()
+    {
+        $block = $this->block();
+        $block->put( 'k', 'x', 120, 0, 9 );
+
+        $this->assertSame( array( array( 'test:zidx:node:9', 120, 'NX' ), array( 'test:zidx:node:9', 120, 'GT' ) ),
+                           array_map( function ( $c ) { return $c[1]; }, $this->redis->callsTo( 'expire' ) ) );
+        $this->assertCount( 0, $this->redis->callsTo( 'eval' ) );
+    }
+
+    public function testBeforeSevenTheScriptRaisesTheTtlAndNoExpireWithAModeIsSent()
+    {
+        $this->redis->setExpireGtSupported( false );
+        $block = $this->block();
+        $block->put( 'k', 'x', 120, 0, 9 );
+
+        $this->assertSame( array(), $this->expiresWithAMode( $this->redis ) );
+        $evals = $this->redis->callsTo( 'eval' );
+        $this->assertCount( 1, $evals );
+        $this->assertSame( array( 'test:zidx:node:9', 120 ), $evals[0][1][1] );
+        $this->assertSame( 1, $evals[0][1][2] );
+    }
+
+    public function testTheServerVersionIsAskedOncePerRequest()
+    {
+        $block = $this->block();
+        $block->put( 'a', 'x', 120, 0, 9 );
+        $block->put( 'b', 'x', 120, 7, 9 );
+        $this->assertCount( 1, $this->redis->callsTo( 'info' ) );
+
+        $_SERVER['REQUEST_TIME_FLOAT'] += 1.25;
+        $block->forRequest();
+        $this->redis->setExpireGtSupported( false );
+        $block->put( 'c', 'x', 120, 0, 9 );
+
+        $this->assertCount( 2, $this->redis->callsTo( 'info' ) );
+        $this->assertCount( 1, $this->redis->callsTo( 'eval' ), 'the new request sees the downgraded server' );
+    }
+
+    public function testAPutWithoutIndexesDoesNotAskForTheVersion()
+    {
+        $block = $this->block();
+        $block->put( 'k', 'x' );
+
+        $this->assertCount( 0, $this->redis->callsTo( 'info' ) );
+    }
+
+    public function testAnUnreadableVersionUsesTheScript()
+    {
+        $redis = new class extends InMemoryRedis {
+            public function info( $section = null )
+            {
+                parent::info( $section );
+                return array( 'os' => 'Linux' );
+            }
+        };
+        $block = $this->block( array(), $redis );
+
+        $this->assertTrue( $block->put( 'k', 'x', 120, 0, 9 ) );
+
+        $this->assertCount( 1, $redis->callsTo( 'eval' ) );
+        $this->assertSame( array(), $this->expiresWithAMode( $redis ) );
+        $this->assertSame( 120, $redis->ttl( 'test:zidx:node:9' ) );
+    }
+
+    public function testAFailingVersionQuerySwitchesTheCacheOff()
+    {
+        $errors = array();
+        $block = $this->block( array( 'logger' => function ( $m ) use ( &$errors ) { $errors[] = $m; } ) );
+        $this->redis->failOnCommand( 'info' );
+
+        $this->assertFalse( $block->put( 'k', 'x', 120, 0, 9 ) );
+
+        $this->assertFalse( $block->isEnabled() );
+        $this->assertCount( 1, $errors );
+        $this->assertSame( array(), $this->redis->keys() );
+    }
+
+    public function testVersionsThatKnowExpireGt()
+    {
+        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '7.0.0' ) );
+        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '7.2.4' ) );
+        $this->assertTrue( sevenxValkeyCacheBlock::versionSupportsExpireGt( '8.0.1' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '6.2.14' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( '' ) );
+        $this->assertFalse( sevenxValkeyCacheBlock::versionSupportsExpireGt( 'unknown' ) );
+    }
+
+    public function testNoMetaKeyIsWritten()
+    {
+        $block = $this->block();
+        $key = $block->cacheKeysToKey( 'k' );
+        $block->put( 'k', 'x', 120, 7, 9 );
+
+        $this->assertSame( array( $key, 'test:zidx:node:9', 'test:zidx:subtree:7' ), $this->redis->keys() );
+        $this->assertCount( 0, $this->redis->callsTo( 'hmset' ) );
+    }
+
+    public function testThePrefetchReadsOnlyTheLiveMembersOfTheSortedIndex()
+    {
+        $writer = $this->block();
+        $writer->put( 'a', 'A', 3600, 0, 9 );
+        $writer->put( 'short', 'S', 10, 0, 9 );
+        $this->redis->advance( 20 );
+        $reader = $this->block();
+        $this->redis->resetCalls();
+
+        $this->assertSame( 'A', $reader->get( 'a', true, 0, 9 ) );
+
+        $mgets = $this->redis->callsTo( 'mget' );
+        $this->assertCount( 1, $mgets );
+        $this->assertSame( array( $writer->cacheKeysToKey( 'a' ) ), $mgets[0][1][0] );
+        $this->assertCount( 0, $this->redis->callsTo( 'smembers' ) );
+        $this->assertCount( 0, $this->redis->callsTo( 'scard' ) );
+    }
+
+    public function testTheOldIndexSetsAreNeitherReadNorWritten()
+    {
+        $block = $this->block();
+        $this->redis->sAdd( 'test:idx:node:9', 'test:old' );
+        $this->redis->set( 'test:old', 'O' );
+
+        $block->put( 'k', 'x', 120, 0, 9 );
+        $this->assertTrue( $block->purgeByNode( 9 ) );
+
+        $this->assertSame( array( 'test:idx:node:9', 'test:old' ), $this->redis->keys() );
+        $this->assertCount( 0, $this->redis->callsTo( 'smembers' ) );
+        $this->assertCount( 1, $this->redis->callsTo( 'sadd' ), 'only the one of the test itself' );
+    }
+}

@@ -25,7 +25,8 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
     private function block( array $settings = array() )
     {
-        return sevenxValkeyCacheBlock::forTests( $this->redis, $settings );
+        $redis = $this->redis;
+        return sevenxValkeyCacheBlock::forTests( $redis, $settings + array( 'clock' => function () use ( $redis ) { return $redis->now(); } ) );
     }
 
     public function testKeyIsThePrefixAndTheMd5OfTheSortedKeys()
@@ -126,18 +127,18 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 'content', $block->get( 'k', false ) );
     }
 
-    public function testPutWithIndexesWritesMetaHashAndIndexSetsWithTheEntryTtl()
+    public function testPutWithIndexesWritesSortedIndexesWithTheEntryTtl()
     {
         $block = $this->block();
         $key = $block->cacheKeysToKey( 'k' );
 
         $block->put( 'k', 'content', 120, 7, 9 );
 
-        $this->assertSame( array( 'subtree_id' => 7, 'node_id' => 9 ), $this->redis->hGetAll( $key . ':meta' ) );
-        $this->assertSame( array( $key ), $this->redis->sMembers( 'test:idx:subtree:7' ) );
-        $this->assertSame( array( $key ), $this->redis->sMembers( 'test:idx:node:9' ) );
-        foreach ( array( $key . ':meta', 'test:idx:subtree:7', 'test:idx:node:9', $key ) as $k )
+        $this->assertSame( array( $key ), $this->redis->zRangeByScore( 'test:zidx:subtree:7', '-inf', '+inf' ) );
+        $this->assertSame( array( $key ), $this->redis->zRangeByScore( 'test:zidx:node:9', '-inf', '+inf' ) );
+        foreach ( array( 'test:zidx:subtree:7', 'test:zidx:node:9', $key ) as $k )
             $this->assertSame( 120, $this->redis->ttl( $k ), $k );
+        $this->assertFalse( in_array( $key . ':meta', $this->redis->keys(), true ), 'no meta hash' );
     }
 
     public function testPutWithoutIndexesWritesNoMetaAndNoIndex()
@@ -158,7 +159,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 2, $this->redis->callsTo( 'multi' )[0][1][0], 'a pipeline, not a transaction' );
     }
 
-    public function testPurgeByNodeRemovesTheEntriesLocksMetaAndTheNodeIndex()
+    public function testPurgeByNodeRemovesTheEntriesLocksAndTheNodeIndex()
     {
         $block = $this->block();
         $a = $block->cacheKeysToKey( 'a' );
@@ -171,7 +172,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
         $this->assertTrue( $block->purgeByNode( 9 ) );
 
-        $this->assertSame( array( $other, $other . ':meta', 'test:idx:node:10' ), $this->redis->keys() );
+        $this->assertSame( array( $other, 'test:zidx:node:10' ), $this->redis->keys() );
         $this->assertFalse( $this->redis->get( $b ) );
     }
 
@@ -207,14 +208,14 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
         $block->purgeByNode( 9 );
 
-        $this->assertSame( array( 'test:idx:subtree:7' ), $this->redis->keys() );
-        $this->assertSame( array( $a ), $this->redis->sMembers( 'test:idx:subtree:7' ) );
+        $this->assertSame( array( 'test:zidx:subtree:7' ), $this->redis->keys() );
+        $this->assertSame( array( $a ), $this->redis->zRangeByScore( 'test:zidx:subtree:7', '-inf', '+inf' ) );
     }
 
     public function testPurgeByNodeWalksTheIndexOfEveryInstallationPrefix()
     {
         $block = $this->block( array( 'prefixes' => array( 'test:', 'other:' ) ) );
-        $this->redis->sAdd( 'other:idx:node:9', 'other:entry' );
+        $this->redis->zAdd( 'other:zidx:node:9', $this->redis->now() + 100, 'other:entry' );
         $this->redis->set( 'other:entry', 'O' );
 
         $block->purgeByNode( 9 );
@@ -232,7 +233,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
         $this->assertSame( array( $block->cacheKeysToKey( 'a' ) ), $this->redis->keys() );
     }
 
-    public function testPurgeByKeyRemovesEntryLockAndMetaOnly()
+    public function testPurgeByKeyRemovesEntryAndLockOnly()
     {
         $block = $this->block();
         $key = $block->cacheKeysToKey( 'k' );
@@ -241,7 +242,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
         $this->assertTrue( $block->purgeByKey( $key ) );
 
-        $this->assertSame( array( 'test:idx:node:9' ), $this->redis->keys() );
+        $this->assertSame( array( 'test:zidx:node:9' ), $this->redis->keys() );
     }
 
     public function testPurgeByCacheKeysDelegatesToPurgeByKey()
@@ -268,7 +269,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
         $this->assertCount( 1, $this->redis->callsTo( 'mget' ) );
         $this->assertCount( 0, $this->redis->callsTo( 'get' ), 'both came from the prefetch' );
-        $this->assertCount( 1, $this->redis->callsTo( 'smembers' ), 'the index is asked for once per request' );
+        $this->assertCount( 1, $this->redis->callsTo( 'zrangebyscore' ), 'the index is asked for once per request' );
     }
 
     public function testAnIndexLargerThanPrefetchMaxKeysIsNotPrefetched()

@@ -62,6 +62,16 @@ class sevenxValkeyCacheBlock
     private $reader = null;
     /** @var callable|null receives the error messages instead of eZDebug (tests) */
     private $logger = null;
+    /** @var callable|null returns the current time in seconds (tests); null: microtime() */
+    private $clock = null;
+    /** Whether the primary knows EXPIRE ... GT (Redis 7.0 and later, Valkey); null until asked, once per request */
+    private $expireGt = null;
+
+    /**
+     * Raises the TTL of KEYS[1] to ARGV[1] seconds unless it already lives longer: EXPIRE ... GT for a server older
+     * than 7.0. A key without a TTL (ttl -1, a freshly created index) gets one.
+     */
+    const SCRIPT_EXPIRE_GT = "local t = redis.call('ttl', KEYS[1]) if t < tonumber(ARGV[1]) then return redis.call('expire', KEYS[1], ARGV[1]) end return 0";
 
     /**
      * Request-scoped in-memory cache to avoid repeated Redis round-trips.
@@ -192,7 +202,8 @@ class sevenxValkeyCacheBlock
      * @param array $settings optional: 'prefix' (ending in ':'), 'ttl', 'lockTtl', 'localCache' (bool),
      *                        'prefetchMaxKeys', 'maxRetries', 'retryDelay' (microseconds), 'prefixes' (what
      *                        installationPrefixes() returns; default: the own prefix only), 'logger' (callable
-     *                        taking the message of each logged error; default: eZDebug)
+     *                        taking the message of each logged error; default: eZDebug), 'clock' (callable returning
+     *                        the current time in seconds; default: microtime())
      * @return sevenxValkeyCacheBlock
      */
     public static function forTests( $redis, array $settings = array() )
@@ -213,6 +224,7 @@ class sevenxValkeyCacheBlock
         if ( isset( $settings['retryDelay'] ) )
             $block->retryDelay = (int) $settings['retryDelay'];
         $block->logger = isset( $settings['logger'] ) ? $settings['logger'] : null;
+        $block->clock = isset( $settings['clock'] ) ? $settings['clock'] : null;
         $block->installationPrefixes = isset( $settings['prefixes'] ) ? $settings['prefixes'] : array( $block->prefix );
         return $block;
     }
@@ -249,6 +261,44 @@ class sevenxValkeyCacheBlock
         $this->prefetchedNodes = array();
         $this->prefetchedSubtrees = array();
         $this->enabled = $this->configuredEnabled;
+        $this->expireGt = null;
+    }
+
+    /** The current time in seconds, as a float. */
+    private function now()
+    {
+        return $this->clock !== null ? (float) call_user_func( $this->clock ) : microtime( true );
+    }
+
+    /**
+     * Whether the primary supports EXPIRE ... GT, from the redis_version of INFO server (Valkey reports a compatible
+     * one), asked once per request. A reply without a readable version counts as an old server: the Lua fallback works
+     * everywhere. Unguarded: call() wraps it.
+     *
+     * @return bool
+     */
+    private function supportsExpireGt()
+    {
+        if ( $this->expireGt === null )
+        {
+            $info = $this->redis->info( 'server' );
+            $version = ( is_array( $info ) && isset( $info['redis_version'] ) ) ? (string) $info['redis_version'] : '';
+            $this->expireGt = self::versionSupportsExpireGt( $version );
+        }
+        return $this->expireGt;
+    }
+
+    /**
+     * Whether a server of this redis_version knows EXPIRE ... GT (pure): 7.0 and later; false for an unreadable one.
+     *
+     * @param string $version
+     * @return bool
+     */
+    public static function versionSupportsExpireGt( $version )
+    {
+        if ( !preg_match( '/^(\d+)\.(\d+)/', trim( (string) $version ) ) )
+            return false;
+        return version_compare( trim( (string) $version ), '7.0.0', '>=' );
     }
 
     public function isEnabled()
@@ -388,7 +438,6 @@ class sevenxValkeyCacheBlock
 
         $key = $this->cacheKeysToKey( $cacheKeys );
         $lockKey = $this->lockKey( $key );
-        $metaKey = $this->metaKey( $key );
 
         if ( $ttl === null || $ttl <= 0 )
         {
@@ -398,27 +447,33 @@ class sevenxValkeyCacheBlock
         $subTreeExpiry = (int) $subTreeExpiry;
         $nodeExpiry = (int) $nodeExpiry;
 
-        $result = $this->call( 'put', function () use ( $key, $content, $ttl, $lockKey, $metaKey, $subTreeExpiry, $nodeExpiry ) {
+        $result = $this->call( 'put', function () use ( $key, $content, $ttl, $lockKey, $subTreeExpiry, $nodeExpiry ) {
+            $indexes = array();
+            if ( $subTreeExpiry )
+                $indexes[] = $this->subtreeIndexKey( $subTreeExpiry );
+            if ( $nodeExpiry )
+                $indexes[] = $this->nodeIndexKey( $nodeExpiry );
+            $expireGt = $indexes ? $this->supportsExpireGt() : false;
+            $now = $this->now();
+
             // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
             $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
 
-            if ( $subTreeExpiry || $nodeExpiry )
+            foreach ( $indexes as $indexKey )
             {
-                $pipe->hMSet( $metaKey, array(
-                    'subtree_id' => $subTreeExpiry,
-                    'node_id'    => $nodeExpiry,
-                ) );
-                $pipe->expire( $metaKey, $ttl );
-
-                if ( $subTreeExpiry )
+                // Scored by the moment the entry expires: members past it are dropped here and never read again.
+                $pipe->zAdd( $indexKey, $now + $ttl, $key );
+                $pipe->zRemRangeByScore( $indexKey, '-inf', (string) $now );
+                // The index lives as long as its longest-lived entry: a shorter TTL written later must not cut it.
+                if ( $expireGt )
                 {
-                    $pipe->sAdd( $this->subtreeIndexKey( $subTreeExpiry ), $key );
-                    $pipe->expire( $this->subtreeIndexKey( $subTreeExpiry ), $ttl );
+                    // GT never sets a TTL on a key without one (that counts as infinite), so NX gives a new index its first
+                    $pipe->expire( $indexKey, $ttl, 'NX' );
+                    $pipe->expire( $indexKey, $ttl, 'GT' );
                 }
-                if ( $nodeExpiry )
+                else
                 {
-                    $pipe->sAdd( $this->nodeIndexKey( $nodeExpiry ), $key );
-                    $pipe->expire( $this->nodeIndexKey( $nodeExpiry ), $ttl );
+                    $pipe->eval( self::SCRIPT_EXPIRE_GT, array( $indexKey, $ttl ), 1 );
                 }
             }
 
@@ -471,12 +526,11 @@ class sevenxValkeyCacheBlock
         return $done;
     }
 
-    /** Deletes an entry with its lock and metadata, and drops it from the local cache. Unguarded: call() wraps it. */
+    /** Deletes an entry with its lock, and drops it from the local cache. Unguarded: call() wraps it. */
     private function deleteEntry( $key )
     {
         $this->redis->del( $key );
         $this->redis->del( $this->lockKey( $key ) );
-        $this->redis->del( $this->metaKey( $key ) );
 
         if ( $this->useLocalCache )
         {
@@ -512,7 +566,7 @@ class sevenxValkeyCacheBlock
         {
             $done = $this->call( "purge $kind", function () use ( $kind, $id ) {
                 foreach ( $this->installationPrefixes() as $prefix )
-                    $this->purgeIndex( $prefix . 'idx:' . $kind . ':' . $id );
+                    $this->purgeIndex( $prefix . 'zidx:' . $kind . ':' . $id );
                 return true;
             }, false );
         }
@@ -521,10 +575,10 @@ class sevenxValkeyCacheBlock
         return $done;
     }
 
-    /** Purges every entry an index set lists, then the set. Unguarded: call() wraps it. */
+    /** Purges every entry an index lists that has not expired yet, then the index. Unguarded: call() wraps it. */
     private function purgeIndex( $indexKey )
     {
-        $keys = $this->redis->sMembers( $indexKey );
+        $keys = $this->redis->zRangeByScore( $indexKey, (string) $this->now(), '+inf' );
         if ( is_array( $keys ) )
         {
             foreach ( $keys as $key )
@@ -802,7 +856,7 @@ class sevenxValkeyCacheBlock
         $this->prefetchedNodes[$nodeID] = true;
         $indexKey = $this->nodeIndexKey( $nodeID );
         // 1.0.2.4: only a small index is prefetched. An index lists every variant of every block of the node (one per
-        // user, address, siteaccess), never cleaned of expired ones: on se7enx.com an MGET of 2 300 keys, some
+        // user, address, siteaccess) that has not expired: on se7enx.com an MGET of 2 300 keys, some
         // megabytes, blocked Valkey for 20 ms and more to serve one block.
         return $this->prefetchIndex( $indexKey );
     }
@@ -814,11 +868,10 @@ class sevenxValkeyCacheBlock
             return true;
         return $this->call( 'prefetch', function () use ( $indexKey ) {
             $reader = $this->reader();
-            if ( !self::shouldPrefetch( $reader->sCard( $indexKey ), $this->prefetchMaxKeys ) )
-                return true;
-            $keys = $reader->sMembers( $indexKey );
-
-            if ( !is_array( $keys ) || empty( $keys ) )
+            // One member more than allowed is enough to tell that the index is too large
+            $keys = $reader->zRangeByScore( $indexKey, (string) $this->now(), '+inf',
+                                            array( 'limit' => array( 0, max( 0, (int) $this->prefetchMaxKeys ) + 1 ) ) );
+            if ( !is_array( $keys ) || !self::shouldPrefetch( count( $keys ), $this->prefetchMaxKeys ) )
                 return true;
 
             $values = $reader->mGet( $keys );
@@ -845,7 +898,7 @@ class sevenxValkeyCacheBlock
         $this->prefetchedSubtrees[$subtreeID] = true;
         $indexKey = $this->subtreeIndexKey( $subtreeID );
         // 1.0.2.4: only a small index is prefetched. An index lists every variant of every block of the node (one per
-        // user, address, siteaccess), never cleaned of expired ones: on se7enx.com an MGET of 2 300 keys, some
+        // user, address, siteaccess) that has not expired: on se7enx.com an MGET of 2 300 keys, some
         // megabytes, blocked Valkey for 20 ms and more to serve one block.
         return $this->prefetchIndex( $indexKey );
     }
@@ -882,19 +935,15 @@ class sevenxValkeyCacheBlock
         return $key . ':lock';
     }
 
-    private function metaKey( $key )
-    {
-        return $key . ':meta';
-    }
-
+    // Sorted sets; the plain sets of earlier versions (idx:node:, idx:subtree:) are no longer read and expire on their own
     private function nodeIndexKey( $nodeID )
     {
-        return $this->prefix . 'idx:node:' . $nodeID;
+        return $this->prefix . 'zidx:node:' . $nodeID;
     }
 
     private function subtreeIndexKey( $subtreeID )
     {
-        return $this->prefix . 'idx:subtree:' . $subtreeID;
+        return $this->prefix . 'zidx:subtree:' . $subtreeID;
     }
 
     /**
