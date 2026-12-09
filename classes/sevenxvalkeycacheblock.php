@@ -54,6 +54,8 @@ class sevenxValkeyCacheBlock
     private $readHost = '';
     private $readPort = 6379;
     private $reader = null;
+    /** @var callable|null receives the error messages instead of eZDebug (tests) */
+    private $logger = null;
 
     /**
      * Request-scoped in-memory cache to avoid repeated Redis round-trips.
@@ -185,7 +187,8 @@ class sevenxValkeyCacheBlock
      * @param object $redis the connection (primary and reader)
      * @param array $settings optional: 'prefix' (ending in ':'), 'ttl', 'lockTtl', 'localCache' (bool),
      *                        'prefetchMaxKeys', 'maxRetries', 'retryDelay' (microseconds), 'prefixes' (what
-     *                        installationPrefixes() returns; default: the own prefix only)
+     *                        installationPrefixes() returns; default: the own prefix only), 'logger' (callable
+     *                        taking the message of each logged error; default: eZDebug)
      * @return sevenxValkeyCacheBlock
      */
     public static function forTests( $redis, array $settings = array() )
@@ -203,6 +206,7 @@ class sevenxValkeyCacheBlock
             $block->maxRetries = (int) $settings['maxRetries'];
         if ( isset( $settings['retryDelay'] ) )
             $block->retryDelay = (int) $settings['retryDelay'];
+        $block->logger = isset( $settings['logger'] ) ? $settings['logger'] : null;
         $block->installationPrefixes = isset( $settings['prefixes'] ) ? $settings['prefixes'] : array( $block->prefix );
         return $block;
     }
@@ -219,6 +223,43 @@ class sevenxValkeyCacheBlock
     public function isEnabled()
     {
         return $this->enabled;
+    }
+
+    private function logError( $message )
+    {
+        if ( $this->logger !== null )
+            call_user_func( $this->logger, $message );
+        else
+            eZDebug::writeError( $message, __CLASS__ );
+    }
+
+    /**
+     * Runs one server operation. A server that fails, restarts or times out must not abort the page: on any
+     * Throwable the failure is logged (the operation and the key prefix, never a value), the cache is switched off
+     * for the rest of the request, and $fallback is returned. Once switched off, no further server call is made and
+     * there is no reconnect within the request (a second connect attempt against a dead server only doubles the wait).
+     * The next request starts with the configured state again.
+     *
+     * @param string $op short name of the operation, for the log
+     * @param callable $fn the server calls
+     * @param mixed $fallback returned when the operation did not run or failed
+     * @return mixed
+     */
+    private function call( $op, $fn, $fallback )
+    {
+        if ( !$this->enabled )
+            return $fallback;
+        try
+        {
+            return call_user_func( $fn );
+        }
+        catch ( \Throwable $e )
+        {
+            $this->enabled = false;
+            $this->logError( "Valkey cache: operation '$op' failed (key prefix '" . $this->prefix . "'), the cache is switched off for this request: "
+                             . get_class( $e ) . ': ' . $e->getMessage() );
+            return $fallback;
+        }
     }
 
     /**
@@ -257,7 +298,9 @@ class sevenxValkeyCacheBlock
             return $this->localCache[$key];
         }
 
-        $content = $this->reader()->get( $key );
+        $content = $this->call( 'get', function () use ( $key ) { return $this->reader()->get( $key ); }, false );
+        if ( !$this->enabled )
+            return false;
 
         if ( !$lock )
         {
@@ -273,7 +316,11 @@ class sevenxValkeyCacheBlock
         {
             // Try to take the generation lock.
             $lockValue = microtime( true );
-            $gotLock = $this->redis->set( $lockKey, $lockValue, array( 'nx', 'ex' => $this->lockTtl ) );
+            $gotLock = $this->call( 'lock', function () use ( $lockKey, $lockValue ) {
+                return $this->redis->set( $lockKey, $lockValue, array( 'nx', 'ex' => $this->lockTtl ) );
+            }, false );
+            if ( !$this->enabled )
+                return false;
 
             if ( $gotLock )
             {
@@ -320,39 +367,45 @@ class sevenxValkeyCacheBlock
         $subTreeExpiry = (int) $subTreeExpiry;
         $nodeExpiry = (int) $nodeExpiry;
 
-        // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
-        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        $result = $this->call( 'put', function () use ( $key, $content, $ttl, $lockKey, $metaKey, $subTreeExpiry, $nodeExpiry ) {
+            // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
+            $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
 
-        if ( $subTreeExpiry || $nodeExpiry )
-        {
-            $pipe->hMSet( $metaKey, array(
-                'subtree_id' => $subTreeExpiry,
-                'node_id'    => $nodeExpiry,
-            ) );
-            $pipe->expire( $metaKey, $ttl );
-
-            if ( $subTreeExpiry )
+            if ( $subTreeExpiry || $nodeExpiry )
             {
-                $pipe->sAdd( $this->subtreeIndexKey( $subTreeExpiry ), $key );
-                $pipe->expire( $this->subtreeIndexKey( $subTreeExpiry ), $ttl );
-            }
-            if ( $nodeExpiry )
-            {
-                $pipe->sAdd( $this->nodeIndexKey( $nodeExpiry ), $key );
-                $pipe->expire( $this->nodeIndexKey( $nodeExpiry ), $ttl );
-            }
-        }
+                $pipe->hMSet( $metaKey, array(
+                    'subtree_id' => $subTreeExpiry,
+                    'node_id'    => $nodeExpiry,
+                ) );
+                $pipe->expire( $metaKey, $ttl );
 
-        $pipe->setEx( $key, $ttl, $content );
-        $pipe->del( $lockKey );
-        $result = $pipe->exec();
+                if ( $subTreeExpiry )
+                {
+                    $pipe->sAdd( $this->subtreeIndexKey( $subTreeExpiry ), $key );
+                    $pipe->expire( $this->subtreeIndexKey( $subTreeExpiry ), $ttl );
+                }
+                if ( $nodeExpiry )
+                {
+                    $pipe->sAdd( $this->nodeIndexKey( $nodeExpiry ), $key );
+                    $pipe->expire( $this->nodeIndexKey( $nodeExpiry ), $ttl );
+                }
+            }
+
+            $pipe->setEx( $key, $ttl, $content );
+            $pipe->del( $lockKey );
+            return $pipe->exec();
+        }, false );
+
+        // exec() returns false, or a list whose entry for SETEX (the second to last) is false, when the write failed
+        if ( !is_array( $result ) || $result[count( $result ) - 2] === false )
+            return false;
 
         if ( $this->useLocalCache )
         {
             $this->localCache[$key] = $content;
         }
 
-        return ( $result !== false );
+        return true;
     }
 
     /**
@@ -375,6 +428,18 @@ class sevenxValkeyCacheBlock
         if ( !$this->enabled )
             return false;
 
+        $done = $this->call( 'purge', function () use ( $key ) {
+            $this->deleteEntry( $key );
+            return true;
+        }, false );
+        if ( !$done )
+            $this->logError( "Valkey cache: not purged: key $key" );
+        return $done;
+    }
+
+    /** Deletes an entry with its lock and metadata, and drops it from the local cache. Unguarded: call() wraps it. */
+    private function deleteEntry( $key )
+    {
         $this->redis->del( $key );
         $this->redis->del( $this->lockKey( $key ) );
         $this->redis->del( $this->metaKey( $key ) );
@@ -383,7 +448,6 @@ class sevenxValkeyCacheBlock
         {
             unset( $this->localCache[$key] );
         }
-        return true;
     }
 
     /**
@@ -391,13 +455,7 @@ class sevenxValkeyCacheBlock
      */
     public function purgeByNode( $nodeID )
     {
-        if ( !$this->enabled )
-            return false;
-
-        // 1.0.2.7: in the index of every siteaccess, not only the one the change was made in (the admin)
-        foreach ( $this->installationPrefixes() as $prefix )
-            $this->purgeIndex( $prefix . 'idx:node:' . (int) $nodeID );
-        return true;
+        return $this->purgeIndexes( 'node', (int) $nodeID );
     }
 
     /**
@@ -405,15 +463,31 @@ class sevenxValkeyCacheBlock
      */
     public function purgeBySubTree( $subtreeID )
     {
-        if ( !$this->enabled )
-            return false;
-
-        foreach ( $this->installationPrefixes() as $prefix )
-            $this->purgeIndex( $prefix . 'idx:subtree:' . (int) $subtreeID );
-        return true;
+        return $this->purgeIndexes( 'subtree', (int) $subtreeID );
     }
 
-    /** Purges every entry an index set lists, then the set. */
+    /**
+     * Purges the entries an index lists, in the index of every siteaccess of the installation (1.0.2.7), and the
+     * indexes. A purge that cannot be carried out, because the cache is off or the server fails, is logged by what
+     * was not purged, and returns false.
+     */
+    private function purgeIndexes( $kind, $id )
+    {
+        $done = false;
+        if ( $this->enabled )
+        {
+            $done = $this->call( "purge $kind", function () use ( $kind, $id ) {
+                foreach ( $this->installationPrefixes() as $prefix )
+                    $this->purgeIndex( $prefix . 'idx:' . $kind . ':' . $id );
+                return true;
+            }, false );
+        }
+        if ( !$done )
+            $this->logError( "Valkey cache: not purged: $kind $id" );
+        return $done;
+    }
+
+    /** Purges every entry an index set lists, then the set. Unguarded: call() wraps it. */
     private function purgeIndex( $indexKey )
     {
         $keys = $this->redis->sMembers( $indexKey );
@@ -421,7 +495,7 @@ class sevenxValkeyCacheBlock
         {
             foreach ( $keys as $key )
             {
-                $this->purgeByKey( $key );
+                $this->deleteEntry( $key );
             }
         }
         $this->redis->del( $indexKey );
@@ -442,10 +516,11 @@ class sevenxValkeyCacheBlock
         $this->prefetchedNodes = array();
         $this->prefetchedSubtrees = array();
 
-        foreach ( $this->installationPrefixes() as $prefix )
-            self::deleteKeys( $this->redis, $prefix );
-
-        return true;
+        return $this->call( 'flush', function () {
+            foreach ( $this->installationPrefixes() as $prefix )
+                self::deleteKeys( $this->redis, $prefix );
+            return true;
+        }, false );
     }
 
     public function clearAll()
@@ -473,9 +548,11 @@ class sevenxValkeyCacheBlock
         $this->localCache = array();
         $this->prefetchedNodes = array();
         $this->prefetchedSubtrees = array();
-        foreach ( $this->installationPrefixes() as $prefix )
-            self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inikeys', 'inigen' ) );
-        return true;
+        return $this->call( 'clear', function () {
+            foreach ( $this->installationPrefixes() as $prefix )
+                self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inikeys', 'inigen' ) );
+            return true;
+        }, false );
     }
 
     /**
@@ -693,19 +770,30 @@ class sevenxValkeyCacheBlock
         // 1.0.2.4: only a small index is prefetched. An index lists every variant of every block of the node (one per
         // user, address, siteaccess), never cleaned of expired ones: on se7enx.com an MGET of 2 300 keys, some
         // megabytes, blocked Valkey for 20 ms and more to serve one block.
-        if ( !$this->useLocalCache || !self::shouldPrefetch( $this->reader()->sCard( $indexKey ), $this->prefetchMaxKeys ) )
-            return true;
-        $keys = $this->reader()->sMembers( $indexKey );
+        return $this->prefetchIndex( $indexKey );
+    }
 
-        if ( !is_array( $keys ) || empty( $keys ) )
+    /** Reads a small index and its entries into the local cache; false when the server failed. */
+    private function prefetchIndex( $indexKey )
+    {
+        if ( !$this->useLocalCache )
             return true;
+        return $this->call( 'prefetch', function () use ( $indexKey ) {
+            $reader = $this->reader();
+            if ( !self::shouldPrefetch( $reader->sCard( $indexKey ), $this->prefetchMaxKeys ) )
+                return true;
+            $keys = $reader->sMembers( $indexKey );
 
-        $values = $this->reader()->mGet( $keys );
-        foreach ( $keys as $i => $key )
-        {
-            $this->localCache[$key] = $values[$i];
-        }
-        return true;
+            if ( !is_array( $keys ) || empty( $keys ) )
+                return true;
+
+            $values = $reader->mGet( $keys );
+            foreach ( $keys as $i => $key )
+            {
+                $this->localCache[$key] = $values[$i];
+            }
+            return true;
+        }, false );
     }
 
     /**
@@ -725,19 +813,7 @@ class sevenxValkeyCacheBlock
         // 1.0.2.4: only a small index is prefetched. An index lists every variant of every block of the node (one per
         // user, address, siteaccess), never cleaned of expired ones: on se7enx.com an MGET of 2 300 keys, some
         // megabytes, blocked Valkey for 20 ms and more to serve one block.
-        if ( !$this->useLocalCache || !self::shouldPrefetch( $this->reader()->sCard( $indexKey ), $this->prefetchMaxKeys ) )
-            return true;
-        $keys = $this->reader()->sMembers( $indexKey );
-
-        if ( !is_array( $keys ) || empty( $keys ) )
-            return true;
-
-        $values = $this->reader()->mGet( $keys );
-        foreach ( $keys as $i => $key )
-        {
-            $this->localCache[$key] = $values[$i];
-        }
-        return true;
+        return $this->prefetchIndex( $indexKey );
     }
 
     /**
