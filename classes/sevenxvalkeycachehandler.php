@@ -33,42 +33,83 @@ class sevenxValkeyCacheHandler implements ezpStaticCache
             return;
         }
 
-        $cache = sevenxValkeyCacheBlock::instance();
+        $nodeIDs = array();
+        foreach ( $nodeList as $nodeID )
+        {
+            $nodeID = (int) $nodeID;
+            if ( $nodeID > 0 )
+            {
+                $nodeIDs[$nodeID] = $nodeID;
+            }
+        }
+        if ( !$nodeIDs )
+        {
+            return;
+        }
+
+        $cache = $this->cache();
         if ( !$cache->isEnabled() )
         {
             return;
         }
 
-        // Purge by every node in the path up to (and including) the root node.
-        // This covers cache blocks that use subtree_expiry on any ancestor.
-        foreach ( $this->getNodePath( $nodeList ) as $nodeID )
+        // Purge by every node on the path from the root to each changed node, for every location of the object.
+        // This covers cache blocks that use subtree_expiry on any ancestor. The root node is skipped, like
+        // eZSubtreeCache::cleanup() does. A node without a row (already deleted) is still purged as itself.
+        $subTreeIDs = $nodeIDs;
+        foreach ( $this->fetchPathStrings( array_values( $nodeIDs ) ) as $pathString )
         {
-            $cache->purgeBySubTree( $nodeID );
+            foreach ( explode( '/', trim( (string) $pathString, '/' ) ) as $id )
+            {
+                $id = (int) $id;
+                if ( $id > 0 )
+                {
+                    $subTreeIDs[$id] = $id;
+                }
+            }
+        }
+        unset( $subTreeIDs[1] );
+
+        foreach ( $subTreeIDs as $id )
+        {
+            $cache->purgeBySubTree( $id );
         }
 
         // Purge by the exact nodes that changed. This covers view caches and
         // cache blocks that use node_expiry.
-        foreach ( $nodeList as $nodeID )
+        foreach ( $nodeIDs as $nodeID )
         {
             $cache->purgeByNode( $nodeID );
         }
     }
 
     /**
-     * Extract the path from the supplied node list, stopping at the root node.
+     * The cache store; a seam so that tests can supply one.
+     *
+     * @return sevenxValkeyCacheBlock
      */
-    private function getNodePath( $nodeList )
+    protected function cache()
     {
-        $return = array();
-        foreach ( $nodeList as $node )
+        return sevenxValkeyCacheBlock::instance();
+    }
+
+    /**
+     * Looks up the path strings of nodes, in one query.
+     *
+     * @param int[] $nodeIDs Positive node ids.
+     * @return array Path string (such as "/1/2/60/") by node id; nodes without a row are missing.
+     */
+    protected function fetchPathStrings( array $nodeIDs )
+    {
+        $rows = eZDB::instance()->arrayQuery(
+            'SELECT node_id, path_string FROM ezcontentobject_tree WHERE node_id IN ( ' . implode( ', ', array_map( 'intval', $nodeIDs ) ) . ' )'
+        );
+        $paths = array();
+        foreach ( $rows as $row )
         {
-            $return[] = $node;
-            if ( $node == 1 )
-            {
-                break;
-            }
+            $paths[(int) $row['node_id']] = $row['path_string'];
         }
-        return $return;
+        return $paths;
     }
 
     public function generateAlwaysUpdatedCache( $quiet = false, $cli = false, $delay = true )
