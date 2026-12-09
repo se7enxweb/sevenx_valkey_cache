@@ -116,8 +116,8 @@ class sevenxValkeyCacheHandlerTest extends PHPUnit\Framework\TestCase
         $store->method( 'isEnabled' )->willReturn( true );
         $subTrees = array();
         $nodes = array();
-        $store->method( 'purgeBySubTree' )->willReturnCallback( function ( $id ) use ( &$subTrees ) { $subTrees[] = $id; return true; } );
-        $store->method( 'purgeByNode' )->willReturnCallback( function ( $id ) use ( &$nodes ) { $nodes[] = $id; return true; } );
+        $store->expects( $this->exactly( 4 ) )->method( 'purgeBySubTree' )->willReturnCallback( function ( $id ) use ( &$subTrees ) { $subTrees[] = $id; return true; } );
+        $store->expects( $this->exactly( 2 ) )->method( 'purgeByNode' )->willReturnCallback( function ( $id ) use ( &$nodes ) { $nodes[] = $id; return true; } );
         $this->handler->store = $store;
 
         $this->handler->generateNodeListCache( array( 62, 63, 62 ) );
