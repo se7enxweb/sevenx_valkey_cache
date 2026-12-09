@@ -105,6 +105,30 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         $this->assertSame( array(), $this->redis->keys() );
     }
 
+    /**
+     * The case seen on a blog listing: many variants of one node written with the long view TTL, then one with a short
+     * cache-block TTL. Before 1.0.2.14 that last write cut the index to its own TTL; once it had gone the index was gone
+     * with it, and a purge of the node found only what was written after, leaving every older variant in place.
+     */
+    #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
+    public function testAShortWriteAfterManyLongOnesLeavesEveryVariantPurgeable( $expireGt, $phpredis )
+    {
+        $block = $this->serverMode( $expireGt, $phpredis, array( 'localCache' => false ) );
+        for ( $i = 1; $i <= 14; $i++ )
+            $block->put( 'variant-' . $i, 'old ' . $i, 3600, 0, 62 );
+        $block->put( 'short', 'S', 60, 0, 62 );
+
+        $this->redis->advance( 300 );
+        $block->put( 'after', 'A', 60, 0, 62 );
+        // the expired short entry is pruned by that write; the 14 long ones and the new one stay listed
+        $this->assertSame( 15, $this->redis->zCard( 'test:zidx:node:62' ), 'the index outlives its short entry' );
+
+        $this->assertTrue( $block->purgeByNode( 62 ) );
+        for ( $i = 1; $i <= 14; $i++ )
+            $this->assertFalse( $block->get( 'variant-' . $i, false ), "variant $i is purged" );
+        $this->assertSame( array(), $this->redis->keys() );
+    }
+
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
     public function testBusyNodeKeepsNoMemberExpiredBeforeTheLastWrite( $expireGt, $phpredis )
     {
