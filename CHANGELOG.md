@@ -3,6 +3,33 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## 1.0.2.14 (2026-12-09)
+
+Code review of the whole extension by ekked (pull request #1), merged with 1.0.2.13. The cache starts cold once
+after the upgrade: see "Upgrading to 1.0.2.14" in the README.
+
+- Fixed: The node and subtree indexes live as long as their longest entry. `put()` sent `EXPIRE` on the index with
+  the TTL of every entry it stored, so a short-lived cache-block cut the index of a node to its own life, and a
+  purge of the node afterwards missed every older variant (a blog listing had 14 entries, its index listed 1). The
+  indexes are sorted sets (`zidx:node:`, `zidx:subtree:`) scored by the moment each entry expires; their TTL is only
+  ever raised, with `EXPIRE ... NX` and `EXPIRE ... GT` on Valkey/Redis 7 and phpredis 6, else with a Lua script.
+  Expired members are pruned on every write.
+- Fixed: A purge takes the index with `RENAME` before deleting its members, so an entry indexed meanwhile is not lost.
+- Fixed: Generation locks carry a token and are released only by their holder (compare-and-delete); locks a request
+  still holds are released at shutdown and at the start of the next request of a persistent worker.
+- Fixed: Every server call is guarded: a failing server switches the cache off for the rest of the request and is
+  logged, a failed pipeline counts as a failure, and the next request tries again.
+- Fixed: A change purges the subtree entries of every ancestor of the changed node.
+- Fixed: The installation hash (`InstallationHash=auto`) is derived from the database server, port, name, the site
+  name and the installation root, and the key prefix carries the serializer marker.
+- Fixed: The INI cache and the clear script read the global `settings/override/valkeycache.ini.append.php`; the clear
+  script is limited to its own installation.
+- Fixed: The per-request reset of 1.0.2.13 and the one of the review are one: `forRequest()` (process id and
+  `REQUEST_TIME_FLOAT`) also runs from `get()`, `put()`, `purgeByKey()` and the prefetches.
+- Added: `ConnectTimeout` and `ReadTimeout` settings.
+- Added: An in-memory connection fake and DB-less tests of behaviour, failures, locks, sorted indexes, purges, the
+  clear and the settings file; integration tests against a real Valkey and a CI job that runs them.
+
 ## 1.0.2.13 (2026-12-09)
 
 - Fixed: The in-memory LocalCache lives for one request only. A persistent worker (Velocity) kept the cache object

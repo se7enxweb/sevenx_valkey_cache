@@ -386,7 +386,7 @@ the fixed 3600 seconds. Kernels already patched need the new patch applied;
 The Exponential 6.0.15 kernel line carries the same logic in
 `kernel/private/classes/views/content/view.php`.
 
-## Upgrading to 1.0.2.13
+## Upgrading to 1.0.2.14
 
 * **The cache starts cold once.** The key prefix of view caches and cache-blocks now carries the installation hash and
   the serializer marker, and the node and subtree indexes are sorted sets under new keys (`zidx:`); the compiled
