@@ -83,8 +83,23 @@ class sevenxValkeyCacheBlock
      */
     const INDEX_PRUNE_GRACE = 5;
 
-    /** Index members whose entries and locks one UNLINK call removes when an index is purged. */
+    /** Index members whose entries one UNLINK call removes when an index is purged. */
     const PURGE_BATCH = 500;
+
+    /** Deletes the lock KEYS[1] only while it still holds the token ARGV[1]: a lock is released by its holder alone. */
+    const SCRIPT_COMPARE_AND_DELETE = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0";
+
+    /**
+     * The generation locks this request took and has not released yet: lock key => token as stored (serialized).
+     * @var array
+     */
+    private $heldLocks = array();
+
+    /** True for the instance of instance(): it releases its held locks at shutdown. Never for forTests(). */
+    private $releaseAtShutdown = false;
+
+    /** Whether the shutdown release is registered in this process. */
+    private static $shutdownRegistered = false;
 
     /**
      * Request-scoped in-memory cache to avoid repeated Redis round-trips.
@@ -168,6 +183,7 @@ class sevenxValkeyCacheBlock
             $this->redis->setOption( Redis::OPT_SERIALIZER, $serializer );
             $this->enabled = true;
             $this->configuredEnabled = true;
+            $this->releaseAtShutdown = true;
         }
         catch ( Exception $e )
         {
@@ -265,7 +281,10 @@ class sevenxValkeyCacheBlock
      * RoadRunner, Swoole) keeps this object, so what was read in an earlier request must not be served in a later
      * one: another process may have changed the entry in between. Drops the in-memory copy and the prefetch state
      * and puts the enabled flag back to its configured value, so a server failure in one request does not switch the
-     * cache off for the worker for good. Does nothing while the request identifier is unchanged.
+     * cache off for the worker for good. Locks the last request still held (it ended without writing, and a worker
+     * may never run the shutdown release) are released, best effort through the guarded call path, once the enabled
+     * flag is back: a server that failed in the last request may answer again. If it does not, they are dropped and
+     * expire with their TTL. Does nothing while the request identifier is unchanged.
      */
     public function forRequest()
     {
@@ -278,6 +297,75 @@ class sevenxValkeyCacheBlock
         $this->prefetchedSubtrees = array();
         $this->enabled = $this->configuredEnabled;
         $this->expireGt = null;
+        $this->releaseHeldLocks();
+    }
+
+    /**
+     * Releases every generation lock this request still holds, each only while it still holds this request's token,
+     * in one round-trip. Called at shutdown, so a request that ends without writing (generation failed, exit after a
+     * redirect, a fatal error) does not keep others waiting for the lock. Never throws; with the cache switched off it
+     * makes no server call and only forgets the locks, which then expire with their TTL.
+     *
+     * @return bool true when nothing was held or everything was released
+     */
+    public function releaseHeldLocks()
+    {
+        $locks = $this->heldLocks;
+        $this->heldLocks = array();
+        if ( empty( $locks ) )
+            return true;
+        return (bool) $this->call( 'unlock', function () use ( $locks ) {
+            $this->releaseLocks( $locks );
+            return true;
+        }, false );
+    }
+
+    /**
+     * Deletes the given locks (lock key => token) with the compare-and-delete script, in one pipeline: a lock that
+     * expired and was taken by another request in the meantime stays. Unguarded: call() wraps it.
+     *
+     * @param array $locks lock key => token
+     */
+    private function releaseLocks( array $locks )
+    {
+        if ( empty( $locks ) )
+            return;
+        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        foreach ( $locks as $lockKey => $token )
+            $pipe->eval( self::SCRIPT_COMPARE_AND_DELETE, array( $lockKey, $token ), 1 );
+        $results = $pipe->exec();
+        // a script error comes back as false in its slot (the text in getLastError()); 0 means "not ours any more"
+        if ( !is_array( $results ) || count( $results ) !== count( $locks ) || in_array( false, $results, true ) )
+        {
+            $error = (string) $this->redis->getLastError();
+            $this->redis->clearLastError();
+            throw new RedisException( 'The lock could not be released: ' . $error );
+        }
+    }
+
+    /** The held locks among the given entry keys (lock key => token), forgotten as held. */
+    private function takeHeldLocksOf( array $keys )
+    {
+        $locks = array();
+        foreach ( $keys as $key )
+        {
+            $lockKey = $this->lockKey( $key );
+            if ( isset( $this->heldLocks[$lockKey] ) )
+            {
+                $locks[$lockKey] = $this->heldLocks[$lockKey];
+                unset( $this->heldLocks[$lockKey] );
+            }
+        }
+        return $locks;
+    }
+
+    /** Registers releaseHeldLocks() of this instance as a shutdown function, once per process. */
+    private function registerShutdownRelease()
+    {
+        if ( !$this->releaseAtShutdown || self::$shutdownRegistered )
+            return;
+        self::$shutdownRegistered = true;
+        register_shutdown_function( array( $this, 'releaseHeldLocks' ) );
     }
 
     /** The current time in seconds, as a float. */
@@ -428,16 +516,19 @@ class sevenxValkeyCacheBlock
 
         if ( $content === false )
         {
-            // Try to take the generation lock.
-            $lockValue = microtime( true );
-            $gotLock = $this->call( 'lock', function () use ( $lockKey, $lockValue ) {
-                return $this->redis->set( $lockKey, $lockValue, array( 'nx', 'ex' => $this->lockTtl ) );
+            // Try to take the generation lock. Its value is a token of this request: only the holder releases it.
+            $token = bin2hex( random_bytes( 16 ) );
+            $gotLock = $this->call( 'lock', function () use ( $lockKey, $token ) {
+                return $this->redis->set( $lockKey, $token, array( 'nx', 'ex' => $this->lockTtl ) );
             }, false );
             if ( !$this->enabled )
                 return false;
 
             if ( $gotLock )
             {
+                // Kept as stored: SET applies the serializer option, the arguments of a script are sent as they are.
+                $this->heldLocks[$lockKey] = $this->redis->_serialize( $token );
+                $this->registerShutdownRelease();
                 // Caller is responsible for generating and calling put().
                 return false;
             }
@@ -470,7 +561,6 @@ class sevenxValkeyCacheBlock
             return false;
 
         $key = $this->cacheKeysToKey( $cacheKeys );
-        $lockKey = $this->lockKey( $key );
 
         if ( $ttl === null || $ttl <= 0 )
         {
@@ -480,7 +570,7 @@ class sevenxValkeyCacheBlock
         $subTreeExpiry = (int) $subTreeExpiry;
         $nodeExpiry = (int) $nodeExpiry;
 
-        $result = $this->call( 'put', function () use ( $key, $content, $ttl, $lockKey, $subTreeExpiry, $nodeExpiry ) {
+        $result = $this->call( 'put', function () use ( $key, $content, $ttl, $subTreeExpiry, $nodeExpiry ) {
             $indexes = array();
             if ( $subTreeExpiry )
                 $indexes[] = $this->subtreeIndexKey( $subTreeExpiry );
@@ -520,8 +610,6 @@ class sevenxValkeyCacheBlock
 
             $pipe->setEx( $key, $ttl, $content );
             $checked[] = $slot++;
-            $pipe->del( $lockKey );
-            $slot++;
             $results = $pipe->exec();
             // exec() returns false, or one reply per command with false in the slot of one that got an error reply
             if ( !is_array( $results ) || count( $results ) !== $slot )
@@ -534,6 +622,11 @@ class sevenxValkeyCacheBlock
 
         if ( !$result )
             return false;
+
+        // A writer that does not hold the lock (it gave up waiting) leaves the lock of the generating request alone.
+        $locks = $this->takeHeldLocksOf( array( $key ) );
+        if ( $locks )
+            $this->call( 'unlock', function () use ( $locks ) { $this->releaseLocks( $locks ); return true; }, false );
 
         if ( $this->useLocalCache )
         {
@@ -572,11 +665,14 @@ class sevenxValkeyCacheBlock
         return $done;
     }
 
-    /** Deletes an entry with its lock, and drops it from the local cache. Unguarded: call() wraps it. */
+    /**
+     * Deletes an entry, releases its lock when this request holds it (the lock of another request stays: that
+     * request is still generating), and drops it from the local cache. Unguarded: call() wraps it.
+     */
     private function deleteEntry( $key )
     {
         $this->redis->del( $key );
-        $this->redis->del( $this->lockKey( $key ) );
+        $this->releaseLocks( $this->takeHeldLocksOf( array( $key ) ) );
 
         if ( $this->useLocalCache )
         {
@@ -626,8 +722,9 @@ class sevenxValkeyCacheBlock
      * concurrent request indexes while this runs lands in a fresh index and is purged by the next purge, instead of
      * being deleted unseen with the old one. Every member goes, also those the score calls expired: this host's clock
      * may run ahead of the server's, and deleting an expired key costs nothing. The keys are removed with UNLINK, a
-     * batch of members per call, in one pipeline. A purge that fails after the take leaves the members only in the taken
-     * key, which expires with the entries; a later purge does not see them (known limit, README). Unguarded: call() wraps it.
+     * batch of members per call, in one pipeline; generation locks of other requests are not touched. A purge that
+     * fails after the take leaves the members only in the taken key, which expires with the entries; a later purge
+     * does not see them (known limit, README). Unguarded: call() wraps it.
      */
     private function purgeIndex( $indexKey )
     {
@@ -661,15 +758,10 @@ class sevenxValkeyCacheBlock
         $commands = 0;
         foreach ( array_chunk( $members, self::PURGE_BATCH ) as $batch )
         {
-            $keys = array();
-            foreach ( $batch as $key )
-            {
-                $keys[] = $key;
-                $keys[] = $this->lockKey( $key );
-                if ( $this->useLocalCache )
+            if ( $this->useLocalCache )
+                foreach ( $batch as $key )
                     unset( $this->localCache[$key] );
-            }
-            $pipe->unlink( $keys );
+            $pipe->unlink( $batch );
             $commands++;
         }
         $pipe->unlink( $taken );
@@ -678,6 +770,9 @@ class sevenxValkeyCacheBlock
         $results = $pipe->exec();
         if ( !is_array( $results ) || count( $results ) !== $commands || in_array( false, $results, true ) )
             throw new RedisException( 'The pipeline did not complete' );
+
+        // Locks stay with the requests generating those entries; only the locks this request holds are released.
+        $this->releaseLocks( $this->takeHeldLocksOf( $members ) );
     }
 
     /**

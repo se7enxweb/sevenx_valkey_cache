@@ -8,7 +8,9 @@
  *  - a clock the test controls (advance(), setNow(), or an injected callable), so expiry never depends on real time;
  *  - fault injection (failOnCall(), failOnCommand(), failAll()) that throws RedisException;
  *  - a record of every command (calls(), callsTo(), callCount()) to assert that nothing was sent after a failure;
- *  - a switch that makes EXPIRE ... GT unsupported, as on a server older than 7.0 (setExpireGtSupported()).
+ *  - a switch that makes EXPIRE ... GT unsupported, as on a server older than 7.0 (setExpireGtSupported());
+ *  - OPT_SERIALIZER = SERIALIZER_PHP as phpredis applies it: string values are serialized by GET/SET/SETEX/MGET and
+ *    _serialize(), but script arguments are sent as they are.
  *
  * @license http://www.gnu.org/licenses/gpl-2.0.txt GNU General Public License v2 (or any later version)
  */
@@ -232,13 +234,41 @@ class InMemoryRedis
         return array( 'redis_version' => $this->version );
     }
 
+    // ---- serializer ------------------------------------------------------------------------------------------
+
+    /** The value as it is stored with the current serializer option; not a server command, so not recorded. */
+    public function _serialize( $value )
+    {
+        if ( $this->serializerIsPhp() )
+            return serialize( $value );
+        return is_scalar( $value ) ? (string) $value : $value;
+    }
+
+    private function serializerIsPhp()
+    {
+        return isset( $this->options[self::OPT_SERIALIZER] ) && $this->options[self::OPT_SERIALIZER] === self::SERIALIZER_PHP;
+    }
+
+    private function pack( $value )
+    {
+        return $this->serializerIsPhp() ? serialize( $value ) : $value;
+    }
+
+    private function unpack( $value )
+    {
+        if ( !$this->serializerIsPhp() || !is_string( $value ) )
+            return $value;
+        $v = @unserialize( $value );
+        return ( $v === false && $value !== serialize( false ) ) ? $value : $v;
+    }
+
     // ---- strings ---------------------------------------------------------------------------------------------
 
     public function get( $key )
     {
         $this->enter( 'get', func_get_args() );
         $v = $this->peek( $key, 'string' );
-        return $v === null ? false : $v;
+        return $v === null ? false : $this->unpack( $v );
     }
 
     /**
@@ -267,7 +297,7 @@ class InMemoryRedis
         $exists = $this->live( $key );
         if ( ( $nx && $exists ) || ( $xx && !$exists ) )
             return false;
-        $this->data[$key] = array( 'type' => 'string', 'value' => $value,
+        $this->data[$key] = array( 'type' => 'string', 'value' => $this->pack( $value ),
                                    'expires' => $ttl !== null ? $this->now() + $ttl : null );
         return true;
     }
@@ -275,7 +305,7 @@ class InMemoryRedis
     public function setEx( $key, $ttl, $value )
     {
         $this->enter( 'setex', func_get_args() );
-        $this->data[$key] = array( 'type' => 'string', 'value' => $value, 'expires' => $this->now() + (float) $ttl );
+        $this->data[$key] = array( 'type' => 'string', 'value' => $this->pack( $value ), 'expires' => $this->now() + (float) $ttl );
         return true;
     }
 
@@ -286,7 +316,7 @@ class InMemoryRedis
         foreach ( $keys as $key )
         {
             $v = $this->peek( $key, 'string' );
-            $out[] = $v === null ? false : $v;
+            $out[] = $v === null ? false : $this->unpack( $v );
         }
         return $out;
     }
@@ -529,6 +559,8 @@ class InMemoryRedis
     public function eval( $script, $args = array(), $numKeys = 0 )
     {
         $this->enter( 'eval', func_get_args() );
+        if ( $this->softFailed( 'eval' ) )
+            return false;
         $keys = array_slice( $args, 0, $numKeys );
         $argv = array_slice( $args, $numKeys );
         foreach ( $this->scripts as $s )

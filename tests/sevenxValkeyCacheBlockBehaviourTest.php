@@ -159,7 +159,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 2, $this->redis->callsTo( 'multi' )[0][1][0], 'a pipeline, not a transaction' );
     }
 
-    public function testPurgeByNodeRemovesTheEntriesLocksAndTheNodeIndex()
+    public function testPurgeByNodeRemovesTheEntriesAndTheNodeIndexButNotTheLockOfAnotherRequest()
     {
         $block = $this->block();
         $a = $block->cacheKeysToKey( 'a' );
@@ -172,7 +172,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
         $this->assertTrue( $block->purgeByNode( 9 ) );
 
-        $this->assertSame( array( $other, 'test:zidx:node:10' ), $this->redis->keys() );
+        $this->assertSame( array( $a . ':lock', $other, 'test:zidx:node:10' ), $this->redis->keys() );
         $this->assertFalse( $this->redis->get( $b ) );
     }
 
@@ -233,7 +233,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
         $this->assertSame( array( $block->cacheKeysToKey( 'a' ) ), $this->redis->keys() );
     }
 
-    public function testPurgeByKeyRemovesEntryAndLockOnly()
+    public function testPurgeByKeyRemovesTheEntryOnlyAndNotTheLockOfAnotherRequest()
     {
         $block = $this->block();
         $key = $block->cacheKeysToKey( 'k' );
@@ -242,7 +242,7 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
 
         $this->assertTrue( $block->purgeByKey( $key ) );
 
-        $this->assertSame( array( 'test:zidx:node:9' ), $this->redis->keys() );
+        $this->assertSame( array( $key . ':lock', 'test:zidx:node:9' ), $this->redis->keys() );
     }
 
     public function testPurgeByCacheKeysDelegatesToPurgeByKey()

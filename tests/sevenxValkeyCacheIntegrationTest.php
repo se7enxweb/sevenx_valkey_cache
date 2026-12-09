@@ -99,6 +99,55 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
         $this->assertSame( $first, $this->redis->get( $key . ':lock' ) );
     }
 
+    public function testALateWriterLeavesTheLockAndOnlyTheHolderReleasesIt()
+    {
+        $this->lateWriter();
+    }
+
+    public function testTheLockTokenIsComparedWithTheSerializerSwitchedOn()
+    {
+        $this->redis->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_PHP );
+        try
+        {
+            $this->lateWriter();
+        }
+        finally
+        {
+            $this->redis->setOption( Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE );
+        }
+    }
+
+    private function lateWriter()
+    {
+        $a = $this->block();
+        $b = $this->block();
+        $lock = $a->cacheKeysToKey( 'late' ) . ':lock';
+
+        $this->assertFalse( $a->get( 'late' ) );
+        $token = $this->redis->get( $lock );
+        $this->assertNotFalse( $token );
+
+        $this->assertTrue( $b->put( 'late', 'B' ) );
+        $this->assertSame( $token, $this->redis->get( $lock ), 'a writer without the lock leaves it in place' );
+
+        $this->assertTrue( $a->put( 'late', 'A' ) );
+        $this->assertSame( 0, (int) $this->redis->exists( $lock ), 'the holder releases it' );
+        $this->assertTrue( $a->isEnabled() );
+
+        // a held lock that expired and was taken by another request survives the release of the first holder
+        $this->assertFalse( $a->get( 'gone' ) );
+        $other = $a->cacheKeysToKey( 'gone' ) . ':lock';
+        $this->redis->del( $other );
+        $this->assertFalse( $b->get( 'gone' ) );
+        $tokenB = $this->redis->get( $other );
+        $this->assertTrue( $a->releaseHeldLocks() );
+        $this->assertSame( $tokenB, $this->redis->get( $other ) );
+
+        $this->assertTrue( $b->releaseHeldLocks() );
+        $this->assertSame( 0, (int) $this->redis->exists( $other ), 'the shutdown release deletes its own token' );
+        $this->assertTrue( $b->isEnabled() );
+    }
+
     public function testExpireGtOnlyExtendsATtl()
     {
         $key = $this->base . 'ttl';

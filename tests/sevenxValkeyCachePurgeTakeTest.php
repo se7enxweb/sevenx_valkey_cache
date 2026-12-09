@@ -120,11 +120,13 @@ class sevenxValkeyCachePurgeTakeTest extends PHPUnit\Framework\TestCase
 
         $entryUnlinks = array_values( array_filter( $redis->callsTo( 'unlink' ), function ( $c ) { return is_array( $c[1][0] ) && count( $c[1][0] ) > 1; } ) );
         $this->assertCount( 3, $entryUnlinks );
-        $this->assertCount( 1000, $entryUnlinks[0][1][0], '500 entries with their locks' );
-        $this->assertCount( 400, $entryUnlinks[2][1][0] );
+        $this->assertCount( 500, $entryUnlinks[0][1][0], '500 entries' );
+        $this->assertCount( 200, $entryUnlinks[2][1][0] );
         $this->assertCount( 1, $redis->callsTo( 'multi' ), 'one pipeline' );
         $this->assertSame( array(), $redis->callsTo( 'del' ) );
-        $this->assertSame( array(), $redis->keys() );
+        $this->assertCount( 1200, $redis->keys(), 'the locks of other requests stay' );
+        foreach ( $redis->keys() as $key )
+            $this->assertStringEndsWith( ':lock', $key );
     }
 
     public function testAPurgeDropsTheEntriesFromTheLocalCache()
