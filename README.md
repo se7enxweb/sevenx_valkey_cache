@@ -205,7 +205,7 @@ the rendered output stored in Redis/Valkey.
 
 Parameters:
 
-* `expiry` — TTL in seconds (default 7200).
+* `expiry` — TTL in seconds (default: `DefaultTTL` of `valkeycache.ini`, 3600).
 * `subtree_expiry` — Node id to use as a subtree dependency. When any node under
   this subtree changes, the block is purged.
 * `node_expiry` — Node id to use as a node dependency. When the node changes,
