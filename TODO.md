@@ -10,7 +10,8 @@ Items marked with `[x]` are already implemented in the current version.
 cluster-safe. It preloads all INI arrays used by the current request with a
 single `MGET`.
 
-Configuration: `valkeycache.ini` — `IniCache=enabled` (default).
+Configuration: `valkeycache.ini` — `IniCache=enabled` (default). Clearing raises a generation
+number; arrays of older generations are not deleted, they expire (`IniTTL`).
 
 **Kernel dependency:** This feature relies on `eZINI` hooks in Exponential
 6.0.15-alpha (not yet released). The hooks call `sevenxValkeyINICache` from
@@ -97,6 +98,15 @@ file only when `include()` or `file_get_contents()` is needed.
 Use `redis-cli --latency` and Exponential's debug accumulator to identify the
 actual bottleneck: network latency, serialization time, lock contention, or
 cache misses. Optimize the hot path first.
+
+## Not done, by design of this version
+- Authentication, TLS and Redis Cluster are not supported. With the PHP serializer a stored value is
+  unserialized, so the server must only be reachable by trusted hosts (see README, "Security").
+- `SCAN` based clears walk the whole key space of the server and cost time on a large one; a cluster would need a
+  scan per node.
+- A request that read an entry before a purge may still write it back after the purge (no per-node version
+  in the key).
+- Serving a stale entry while another request regenerates it (item 4) is not implemented.
 
 ## Recommended next steps
 1. Implement compile-time transformation for `{valkey-block}` (#1).

@@ -808,8 +808,8 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * Deletes this installation's content view caches and {valkey-block} entries with their locks, metadata and node
-     * and subtree indexes, and keeps the compiled INI arrays (the INI keys of sevenxValkeyINICache that share the key
+     * Deletes this installation's content view caches and {valkey-block} entries with their locks and node and
+     * subtree indexes, and keeps the compiled INI arrays (the INI keys of sevenxValkeyINICache that share the key
      * prefix when InstallationHash is a fixed string). Called by sevenxValkeyCacheClearListener when the kernel clears
      * its content or template-block caches.
      *
@@ -829,7 +829,7 @@ class sevenxValkeyCacheBlock
         $this->prefetchedSubtrees = array();
         return $this->call( 'clear', function () {
             foreach ( $this->installationPrefixes() as $prefix )
-                self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inikeys', 'inigen' ) );
+                self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inigen' ) );
             return true;
         }, false );
     }
@@ -1141,21 +1141,6 @@ class sevenxValkeyCacheBlock
             ksort( $cacheKeys );
         }
         return $this->prefix . md5( serialize( $cacheKeys ) );
-    }
-
-    /**
-     * Helpers for the patched content/view.php content view cache path.
-     */
-    public static function contentViewRetrieve( $cachePath, $timestamp )
-    {
-        $content = self::instance()->get( $cachePath, false );
-        return ( $content === false ) ? null : $content;
-    }
-
-    public static function contentViewGenerate( $cachePath, $args )
-    {
-        $data = eZNodeviewfunctions::contentViewGenerate( false, $args );
-        return $data['content'];
     }
 
     private function lockKey( $key )

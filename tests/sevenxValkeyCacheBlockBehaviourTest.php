@@ -302,10 +302,10 @@ class sevenxValkeyCacheBlockBehaviourTest extends PHPUnit\Framework\TestCase
         $block = $this->block();
         $block->put( 'a', 'A', 120, 7, 9 );
         $this->redis->set( 'test:ini:site.ini', 'compiled' );
-        $this->redis->set( 'test:inikeys', 'x' );
+        $this->redis->set( 'test:inigen:x', 'x' );
 
         $this->assertTrue( $block->clearBlocks() );
 
-        $this->assertSame( array( 'test:ini:site.ini', 'test:inikeys' ), $this->redis->keys() );
+        $this->assertSame( array( 'test:ini:site.ini', 'test:inigen:x' ), $this->redis->keys() );
     }
 }

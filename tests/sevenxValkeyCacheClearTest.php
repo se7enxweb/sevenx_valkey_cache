@@ -160,7 +160,7 @@ class sevenxValkeyCacheClearTest extends PHPUnit\Framework\TestCase
         $this->assertSame( array(
             'sevenx_valkey_cache:fixed:i:*', 'sevenx_valkey_cache:fixed:p:*', 'sevenx_valkey_cache:fixed:ini:*',
             'sevenx_valkey_cache:fixed:ini',
-            "sevenx_valkey_cache:inigen:$rootKey", "sevenx_valkey_cache:inikeys:$rootKey",
+            "sevenx_valkey_cache:inigen:$rootKey",
         ), sevenxValkeyCacheClear::patterns( $plan ) );
         $this->assertSame( array( 'sevenx_valkey_cache:*' ), sevenxValkeyCacheClear::patterns( $this->plan( self::ROOT, array(), null, true ) ) );
     }
@@ -175,12 +175,7 @@ class sevenxValkeyCacheClearTest extends PHPUnit\Framework\TestCase
         foreach ( $plan['prefixes'] as $prefix )
             $redis->set( $prefix . 'entry', 'value' );
         foreach ( $plan['keys'] as $key )
-        {
-            if ( $key === $plan['indexKey'] )
-                $redis->sAdd( $key, 'member' );
-            else
-                $redis->set( $key, 'value' );
-        }
+            $redis->set( $key, 'value' );
         return $plan;
     }
 
@@ -192,26 +187,11 @@ class sevenxValkeyCacheClearTest extends PHPUnit\Framework\TestCase
         $others = $redis->keys();
         $mine = $this->writeInstallation( $redis, '/var/www/mine' );
         $ownKeys = count( $redis->keys() ) - count( $others );
-        $this->assertSame( 10, $ownKeys, 'four block prefixes, two INI prefixes, two INI hash keys, generation, index set' );
+        $this->assertSame( 9, $ownKeys, 'four block prefixes, two INI prefixes, two INI hash keys, generation' );
 
         $this->assertSame( $ownKeys, sevenxValkeyCacheClear::flush( $redis, $mine ) );
 
         $this->assertSame( $others, $redis->keys(), "the other installation's keys remain, and only they" );
-    }
-
-    public function testTheIndexSetOfOlderVersionsIsFollowedWithinTheKeyPrefixOnly()
-    {
-        $redis = new InMemoryRedis();
-        $plan = $this->plan( self::ROOT, array( $this->siteAccess( 'site', 'Site' ) ) );
-        $redis->sAdd( $plan['indexKey'], 'sevenx_valkey_cache:webhost:ini' );
-        $redis->sAdd( $plan['indexKey'], 'foreign:webhost:ini' );
-        $redis->sAdd( $plan['indexKey'], 'sevenx_valkey_cache:webhost:not-ini' );
-        foreach ( array( 'sevenx_valkey_cache:webhost:ini', 'foreign:webhost:ini', 'sevenx_valkey_cache:webhost:not-ini' ) as $key )
-            $redis->set( $key, 'value' );
-
-        sevenxValkeyCacheClear::flush( $redis, $plan );
-
-        $this->assertSame( array( 'foreign:webhost:ini', 'sevenx_valkey_cache:webhost:not-ini' ), $redis->keys() );
     }
 
     public function testAllInstallationsClearsTheWholeKeyPrefix()

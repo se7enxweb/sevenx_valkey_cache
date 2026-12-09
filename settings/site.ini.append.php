@@ -24,7 +24,8 @@ class=sevenxValkeyINICacheClearItem
 purgeClass=sevenxValkeyINICacheClearItem
 
 [ContentSettings]
-# Enable the static cache handler so node/subtree changes can purge cached content.
+# Enable the static cache handler so node/subtree changes can purge cached content. This is set for every
+# siteaccess that loads the extension: a siteaccess that needs another static cache handler must override it.
 StaticCache=enabled
 StaticCacheHandler=sevenxValkeyCacheHandler
 
@@ -35,7 +36,8 @@ ViewCaching=enabled
 # For public/anonymous sites the per-user role, limit and discount lists do not
 # affect the rendered full view. Skipping them avoids several DB queries and
 # cuts page generation time. If your site shows role-dependent content, remove
-# these lines or adjust them per node.
+# these lines or adjust them per node. The patched kernel view keeps signed-in visitors out of the shared view
+# cache (doc/kernel_content_view.patch); a kernel without that guard must not use these lines.
 ViewCacheTweaks[]
 ViewCacheTweaks[global]=ignore_userroles;ignore_userlimitedlist;ignore_discountlist
 

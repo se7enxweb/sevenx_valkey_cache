@@ -153,8 +153,7 @@ class sevenxValkeyCacheClear
      * @param string $iniDatabase sevenxValkeyINICache::databaseOfSettings()
      * @param string $host the host name of this process
      * @param bool $allInstallations true: everything under KeyPrefix, of every installation on the server
-     * @return array 'prefixes' => key prefixes, every key below them goes; 'keys' => single keys; 'indexKey' => the
-     *               INI index set of older versions, whose members go too (null for none); 'basePrefix' => KeyPrefix
+     * @return array 'prefixes' => key prefixes, every key below them goes; 'keys' => single keys; 'basePrefix' => KeyPrefix
      */
     public static function plan( array $settings, array $siteAccesses, $root, $iniRoot, $iniDatabase, $host, $allInstallations = false )
     {
@@ -162,7 +161,7 @@ class sevenxValkeyCacheClear
         $installationHash = isset( $settings['InstallationHash'] ) ? trim( (string) $settings['InstallationHash'] ) : 'auto';
         $base = sevenxValkeyCacheBlock::keyPrefix( $keyPrefix, '' );
         if ( $allInstallations )
-            return array( 'prefixes' => array( $base ), 'keys' => array(), 'indexKey' => null, 'basePrefix' => $base );
+            return array( 'prefixes' => array( $base ), 'keys' => array(), 'basePrefix' => $base );
 
         $prefixes = self::blockPrefixes( $keyPrefix, $installationHash, $siteAccesses, $root );
         $keys = array();
@@ -175,14 +174,12 @@ class sevenxValkeyCacheClear
         $rootKey = sevenxValkeyINICache::rootKeyOf( $iniRoot );
         // deleting the generation makes every host start a new one, so no host reads its old INI arrays again
         $keys[] = $base . 'inigen:' . $rootKey;
-        $indexKey = $base . 'inikeys:' . $rootKey;
-        $keys[] = $indexKey;
 
         // The bare KeyPrefix would reach every installation on the server: never without --all-installations.
         $prefixes = array_values( array_filter( array_unique( $prefixes ), function ( $prefix ) use ( $base ) {
             return strlen( $prefix ) > strlen( $base ) && strpos( $prefix, $base ) === 0;
         } ) );
-        return array( 'prefixes' => $prefixes, 'keys' => $keys, 'indexKey' => $indexKey, 'basePrefix' => $base );
+        return array( 'prefixes' => $prefixes, 'keys' => $keys, 'basePrefix' => $base );
     }
 
     /**
@@ -200,8 +197,7 @@ class sevenxValkeyCacheClear
     }
 
     /**
-     * Deletes the keys of a plan: every key below its prefixes (SCAN, never KEYS), the INI hash keys listed in the
-     * index set of older versions (only those under KeyPrefix ending in ':ini'), and its single keys.
+     * Deletes the keys of a plan: every key below its prefixes (SCAN, never KEYS) and its single keys.
      *
      * @param Redis $redis
      * @param array $plan plan()
@@ -212,17 +208,7 @@ class sevenxValkeyCacheClear
         $deleted = 0;
         foreach ( $plan['prefixes'] as $prefix )
             $deleted += sevenxValkeyCacheBlock::deleteKeys( $redis, $prefix );
-        $keys = array();
-        if ( $plan['indexKey'] !== null )
-        {
-            $members = $redis->sMembers( $plan['indexKey'] );
-            foreach ( is_array( $members ) ? $members : array() as $member )
-            {
-                if ( is_string( $member ) && strpos( $member, $plan['basePrefix'] ) === 0 && substr( $member, -4 ) === ':ini' )
-                    $keys[] = $member;
-            }
-        }
-        foreach ( array_unique( array_merge( $keys, $plan['keys'] ) ) as $key )
+        foreach ( array_unique( $plan['keys'] ) as $key )
             $deleted += (int) $redis->del( $key );
         return $deleted;
     }

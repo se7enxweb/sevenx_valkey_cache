@@ -39,8 +39,6 @@
 
 class sevenxValkeyINICache
 {
-    const INI_FILE = 'extension/sevenx_valkey_cache/settings/valkeycache.ini.append.php';
-
     private static $instance;
 
     private $redis;
@@ -265,16 +263,6 @@ class sevenxValkeyINICache
     {
         $root = @realpath( dirname( __DIR__, 3 ) );
         return $root === false ? dirname( __DIR__, 3 ) : $root;
-    }
-
-    /**
-     * The set that lists every INI hash key this installation has written. With InstallationHash=auto each web host
-     * (and the CLI) has a key of its own; clear() needs all of them without scanning the shared key prefix, which
-     * other installations use too.
-     */
-    private function indexKey()
-    {
-        return $this->basePrefix . 'inikeys:' . self::rootKeyOf( self::installationRoot() );
     }
 
     /**
@@ -670,10 +658,11 @@ class sevenxValkeyINICache
     }
 
     /**
-     * Remove every compiled INI cache entry of THIS installation stored in Redis: its own hash key and the keys of its
-     * other web hosts (InstallationHash=auto gives each host one), found in the installation's index set, never by
-     * scanning the shared key prefix. Called by eZCache when the INI caches are cleared (ezcache --clear-tag=ini,
-     * --clear-id=ini/global_ini, --clear-all).
+     * Drops every compiled INI array of THIS installation by raising the generation: no node and no process reads an
+     * array of an earlier generation again, and those arrays expire on their own (IniTTL). Also deletes the hash key of
+     * this host that versions before 1.0.2.3 wrote. Called by eZCache when the INI caches are cleared (ezcache --clear-tag=ini,
+     * --clear-id=ini/global_ini, --clear-all). Hash keys of other hosts that old versions wrote are never read and
+     * not removed by a clear.
      *
      * @return bool
      */
@@ -683,24 +672,7 @@ class sevenxValkeyINICache
             return false;
 
         $this->bumpGeneration();
-        $keys = array( $this->iniHashKey() => true );
-        try
-        {
-            $members = $this->redis->sMembers( $this->indexKey() );
-        }
-        catch ( Exception $e )
-        {
-            $members = array();
-        }
-        foreach ( is_array( $members ) ? $members : array() as $key )
-        {
-            // only INI hash keys under this KeyPrefix, as save() writes them
-            if ( is_string( $key ) && strpos( $key, $this->basePrefix ) === 0 && substr( $key, -4 ) === ':ini' )
-                $keys[$key] = true;
-        }
-        foreach ( array_keys( $keys ) as $key )
-            $this->redis->del( $key );
-        $this->redis->del( $this->indexKey() );
+        $this->redis->del( $this->iniHashKey() );
         return true;
     }
 

@@ -13,13 +13,12 @@
             "role": "Developer"
         }
     ],
-    "minimum-stability": "dev",
     "require": {
         "php": ">=8.0",
+        "ext-redis": "*",
         "se7enxweb/exponential-legacy-installer": "^2.2.6"
     },
     "suggest": {
-        "ext-redis": "The PHP Redis extension is used to connect to Redis/Valkey servers",
         "ext-igbinary": "igbinary provides faster and more compact serialization than the default PHP serializer"
     },
     "extra": {

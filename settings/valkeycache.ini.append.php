@@ -2,6 +2,9 @@
 
 [ValkeyCacheSettings]
 # Redis/Valkey connection settings. Defaults assume a local Valkey or Redis server.
+# This file and the global override settings/override/valkeycache.ini.append.php are read, the override last.
+# Siteaccess-specific values of this block are NOT read: the INI cache and the clear script run before any
+# siteaccess is known. Put your own values in the global override.
 Host=127.0.0.1
 Port=6379
 Database=0
@@ -13,7 +16,8 @@ ReadPort=6379
 # a request at most this long, and the request carries on without the cache. A float; zero, negative or empty
 # means the default.
 ConnectTimeout=1.0
-# Seconds to wait for a reply once connected (a stalled server). A float; zero, negative or empty means the default.
+# Seconds to wait for a reply once connected (a stalled server). It applies to every reply, also to the SCAN calls of a
+# clear, so a very large key space may need a higher value. A float; zero, negative or empty means the default.
 ReadTimeout=2.0
 
 # Prefix applied to every key written by this extension. Keep it unique per
@@ -29,7 +33,8 @@ KeyPrefix=sevenx_valkey_cache:
 # never read each other's entries; a clear removes the entries of both.
 InstallationHash=auto
 
-# Default TTL in seconds for cache entries when no expiry is specified.
+# Default TTL in seconds for cache entries when no expiry is specified ({valkey-block} without expiry, and the
+# compiled and runtime paths alike).
 DefaultTTL=3600
 
 # TTL in seconds for generation locks. If a generating process crashes the lock
@@ -56,9 +61,8 @@ LocalCache=enabled
 PrefetchMaxKeys=32
 
 # Cache compiled eZINI arrays in Redis/Valkey instead of local PHP files.
-# This removes per-request disk touches for var/cache/ini/ files and makes
-# INI caches cluster-safe. Disable this if you prefer the default filesystem
-# cache or if Redis is not available.
+# This removes per-request disk touches for var/cache/ini/ files and lets the web hosts of an installation
+# share the compiled arrays. Disable this if you prefer the default filesystem cache or if Redis is not available.
 IniCache=enabled
 # 1.0.2.3: keep the compiled INI arrays in APCu as well, under the generation that a clear raises, so a request reads
 # one key from Valkey (the generation) instead of one per INI file. Ignored where APCu is not usable.
