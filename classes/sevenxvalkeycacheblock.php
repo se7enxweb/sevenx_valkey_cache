@@ -50,6 +50,8 @@ class sevenxValkeyCacheBlock
     private $prefix;
     /** @var string[]|null the key prefixes of every siteaccess (installationPrefixes()), null until asked for */
     private $installationPrefixes = null;
+    /** the serializer marker of this process's prefix (serializerMarker()): 'i' or 'p' */
+    private $serializerMarker = 'p';
     private $defaultTtl;
     private $lockTtl;
     private $persistent;
@@ -145,7 +147,7 @@ class sevenxValkeyCacheBlock
         $this->port = $this->iniInt( $ini, 'ValkeyCacheSettings', 'Port', 6379 );
         $this->db   = $this->iniInt( $ini, 'ValkeyCacheSettings', 'Database', 0 );
 
-        $this->prefix = $this->prefixOfSettings( $ini, eZINI::instance( 'site.ini' ), eZSys::hostname() . '|' . eZSys::rootDir() );
+        $this->prefix = $this->prefixOfSettings( $ini, eZINI::instance( 'site.ini' ), false );
 
         $this->defaultTtl = $this->iniInt( $ini, 'ValkeyCacheSettings', 'DefaultTTL', 3600 );
         $this->lockTtl = $this->iniInt( $ini, 'ValkeyCacheSettings', 'LockTTL', 30 );
@@ -181,6 +183,9 @@ class sevenxValkeyCacheBlock
                 $serializer = Redis::SERIALIZER_PHP;
             }
             $this->redis->setOption( Redis::OPT_SERIALIZER, $serializer );
+            // entries are kept apart by serializer: a process with the other one cannot read them
+            $this->serializerMarker = self::serializerMarker( $serializer );
+            $this->prefix .= $this->serializerMarker . ':';
             $this->enabled = true;
             $this->configuredEnabled = true;
             $this->releaseAtShutdown = true;
@@ -833,7 +838,8 @@ class sevenxValkeyCacheBlock
      * The key prefixes of the view caches and cache-blocks of every siteaccess of this installation that keeps them in
      * the same Valkey database as this one: this siteaccess's own first, then those of site.ini [SiteAccessSettings]
      * AvailableSiteAccessList[] and RelatedSiteAccessList[], each from that siteaccess's own site.ini and
-     * valkeycache.ini. A siteaccess whose settings cannot be read is left out with a warning.
+     * valkeycache.ini. A siteaccess whose settings cannot be read is left out with a warning. Each with both serializer
+     * markers (markedPrefixes()): a clear or purge from a process without igbinary must reach the entries of one with it.
      *
      * @return string[]
      */
@@ -862,10 +868,9 @@ class sevenxValkeyCacheBlock
                         'server' => $this->iniString( $valkeyIni, 'ValkeyCacheSettings', 'Host', '127.0.0.1' ) . ':'
                                   . $this->iniInt( $valkeyIni, 'ValkeyCacheSettings', 'Port', 6379 ) . '/'
                                   . $this->iniInt( $valkeyIni, 'ValkeyCacheSettings', 'Database', 0 ),
-                        // without a database and site name the hash is of the web host, unknown here, and without
-                        // any hash the prefix is the bare KeyPrefix, under which the keys of every other installation
-                        // on the server lie too: both are left out (null)
-                        'prefix' => $this->prefixOfSettings( $valkeyIni, $siteIni, null, true ),
+                        // without a database and site name, or without any hash (the bare KeyPrefix, under which the
+                        // keys of every other installation on the server lie too), it is left out (null)
+                        'prefix' => $this->prefixOfSettings( $valkeyIni, $siteIni, true ),
                         // 1.0.2.8: the content database it shows; node ids are only the same nodes in the same database
                         'database' => $this->databaseOf( $siteIni ),
                     );
@@ -876,8 +881,11 @@ class sevenxValkeyCacheBlock
                 }
             }
         }
-        $this->installationPrefixes = self::prefixesOnServer( $this->prefix, $this->host . ':' . $this->port . '/' . $this->db, $others,
-                                                              $this->databaseOf( eZINI::instance( 'site.ini' ) ) );
+        $own = substr( $this->prefix, 0, -strlen( $this->serializerMarker . ':' ) );
+        $this->installationPrefixes = self::markedPrefixes(
+            self::prefixesOnServer( $own, $this->host . ':' . $this->port . '/' . $this->db, $others,
+                                    $this->databaseOf( eZINI::instance( 'site.ini' ) ) ),
+            $this->serializerMarker );
         return $this->installationPrefixes;
     }
 
@@ -925,26 +933,30 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * The key prefix of a siteaccess from its valkeycache.ini and site.ini: KeyPrefix, then the InstallationHash (with
-     * auto, installationHash() of its database and site name), ending in ':'.
+     * The key prefix of a siteaccess from its valkeycache.ini and site.ini, without the serializer marker: KeyPrefix,
+     * then the InstallationHash (with auto, installationHash() of its database server, port and name, its site name and
+     * the installation root), ending in ':'.
      *
      * @param eZINI $valkeyIni
      * @param eZINI $siteIni
-     * @param string|null $fallbackSeed the seed without a database and site name; null: no prefix (null returned)
-     * @param bool $requireHash true: null for a prefix without an installation hash (InstallationHash empty)
+     * @param bool $requireName true: null for a siteaccess without a database and site name, and for a prefix without
+     *                          an installation hash (InstallationHash empty)
      * @return string|null
      */
-    private function prefixOfSettings( $valkeyIni, $siteIni, $fallbackSeed, $requireHash = false )
+    private function prefixOfSettings( $valkeyIni, $siteIni, $requireName = false )
     {
         $installationHash = $this->iniString( $valkeyIni, 'ValkeyCacheSettings', 'InstallationHash', 'auto' );
         if ( $installationHash === 'auto' )
         {
-            $installationHash = self::installationHash( $this->iniValue( $siteIni, 'DatabaseSettings', 'Database', '' ),
-                                                        $this->iniValue( $siteIni, 'SiteSettings', 'SiteName', '' ), $fallbackSeed );
-            if ( $installationHash === null )
+            $database = trim( (string) $this->iniValue( $siteIni, 'DatabaseSettings', 'Database', '' ) );
+            $siteName = trim( (string) $this->iniValue( $siteIni, 'SiteSettings', 'SiteName', '' ) );
+            if ( $requireName && $database === '' && $siteName === '' )
                 return null;
+            $installationHash = self::installationHash( $this->iniValue( $siteIni, 'DatabaseSettings', 'Server', '' ),
+                                                        $this->iniValue( $siteIni, 'DatabaseSettings', 'Port', '' ),
+                                                        $database, $siteName, eZSys::rootDir() );
         }
-        if ( $requireHash && trim( (string) $installationHash ) === '' )
+        if ( $requireName && trim( (string) $installationHash ) === '' )
             return null;
         return self::keyPrefix( $this->iniString( $valkeyIni, 'ValkeyCacheSettings', 'KeyPrefix', 'sevenx_valkey_cache' ), $installationHash );
     }
@@ -965,25 +977,55 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * The installation hash of InstallationHash=auto (pure): the first 16 hex digits of the SHA-256 of
-     * "<database>|<site name>", or of $fallbackSeed when both are empty (null: none).
+     * The installation hash of InstallationHash=auto (pure): the first 12 hex digits of the SHA-256 of
+     * "<database server>|<port>|<database>|<site name>|<installation root>". Not the host name: every web host and the
+     * CLI of one installation share the keys, and two installations differ unless all five are equal.
      *
+     * @param string $server
+     * @param string $port
      * @param string $database
      * @param string $siteName
-     * @param string|null $fallbackSeed
-     * @return string|null
+     * @param string $root
+     * @return string
      */
-    public static function installationHash( $database, $siteName, $fallbackSeed )
+    public static function installationHash( $server, $port, $database, $siteName, $root )
     {
-        $seed = trim( (string) $database ) . '|' . trim( (string) $siteName );
-        if ( $seed === '|' )
-        {
-            if ( $fallbackSeed === null )
-                return null;
-            $seed = (string) $fallbackSeed;
-        }
+        $seed = implode( '|', array_map( function ( $part ) { return trim( (string) $part ); },
+                                         array( $server, $port, $database, $siteName, $root ) ) );
         // SHA-256 (not bcrypt): a cache key must be deterministic and fast
-        return substr( hash( 'sha256', $seed ), 0, 16 );
+        return substr( hash( 'sha256', $seed ), 0, 12 );
+    }
+
+    /**
+     * The serializer marker of the key prefix (pure): 'i' for igbinary (Redis::SERIALIZER_IGBINARY, 2), 'p' for any
+     * other. Written as values: a constant of Redis is a fatal error where the PHP redis extension is missing.
+     *
+     * @param int $serializer
+     * @return string
+     */
+    public static function serializerMarker( $serializer )
+    {
+        return (int) $serializer === 2 ? 'i' : 'p';
+    }
+
+    /**
+     * Key prefixes without a marker, each with both serializer markers (pure): the first with $own first, then the
+     * other, then those of the others, each once.
+     *
+     * @param string[] $prefixes ending in ':', the own first
+     * @param string $own the marker of this process
+     * @return string[]
+     */
+    public static function markedPrefixes( array $prefixes, $own )
+    {
+        $marked = array();
+        foreach ( array_values( $prefixes ) as $i => $prefix )
+        {
+            $markers = $i === 0 ? array( $own, $own === 'i' ? 'p' : 'i' ) : array( 'i', 'p' );
+            foreach ( $markers as $marker )
+                $marked[$prefix . $marker . ':'] = true;
+        }
+        return array_keys( $marked );
     }
 
     /**

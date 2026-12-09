@@ -222,15 +222,46 @@ class sevenxValkeyINICache
     }
 
     /**
-     * Build a short, deterministic hash that uniquely identifies this installation.
+     * Build a short, deterministic hash that uniquely identifies this installation: of its root and the database of
+     * its global settings override (databaseOfSettings()), so two installations in the same folder on other database
+     * servers (staging and production on one Valkey) keep apart; per host unless shared across hosts.
+     *
+     * @param bool $sharedAcrossHosts
+     * @param string|null $database databaseOfSettings(); null: read it
      */
-    private function computeInstallationHash( $sharedAcrossHosts = false )
+    private function computeInstallationHash( $sharedAcrossHosts = false, $database = null )
     {
+        if ( $database === null )
+            $database = self::databaseOfSettings( self::installationRoot() );
         if ( $sharedAcrossHosts )
-            return substr( hash( 'sha256', trim( self::installationRoot() ) . '|ini' ), 0, 16 );
+            return substr( hash( 'sha256', trim( self::installationRoot() ) . '|ini|' . $database ), 0, 16 );
         $host = isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : php_uname( 'n' );
 
-        return substr( hash( 'sha256', trim( self::installationRoot() ) . '|' . trim( $host ) ), 0, 16 );
+        return substr( hash( 'sha256', trim( self::installationRoot() ) . '|' . trim( $host ) . '|' . $database ), 0, 16 );
+    }
+
+    /**
+     * Server, Port and Database of [DatabaseSettings] in settings/override/site.ini.append.php below $root, as
+     * "<server>|<port>|<database>" ('' for each one not set). Read from the file: this runs before eZINI, and a
+     * siteaccess is not known yet, so the database of a siteaccess's own settings is not seen here.
+     *
+     * @param string $root the installation root
+     * @return string
+     */
+    public static function databaseOfSettings( $root )
+    {
+        $values = array( 'Server' => '', 'Port' => '', 'Database' => '' );
+        $content = @file_get_contents( rtrim( (string) $root, '/' ) . '/settings/override/site.ini.append.php' );
+        $section = '';
+        foreach ( is_string( $content ) ? preg_split( '/\r?\n/', $content ) : array() as $line )
+        {
+            $line = trim( $line );
+            if ( preg_match( '/^\[([^\]]+)\]$/', $line, $m ) )
+                $section = trim( $m[1] );
+            else if ( $section === 'DatabaseSettings' && preg_match( '/^(Server|Port|Database)\s*=(.*)$/', $line, $m ) )
+                $values[$m[1]] = trim( $m[2] );
+        }
+        return implode( '|', $values );
     }
 
     /**

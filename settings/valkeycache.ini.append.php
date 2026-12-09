@@ -21,8 +21,12 @@ ReadTimeout=2.0
 KeyPrefix=sevenx_valkey_cache:
 
 # Unique identifier for this installation. Set to "auto" to generate a hash
-# from the database name, site name, filesystem root and hostname. Use a fixed
-# string when you want several servers to share the same cache.
+# of the database server, port, name, site name and installation root (not the
+# host name: every web host and the CLI of one installation share the keys).
+# Use a fixed string when you want several installations to share the same
+# cache. Either way the key prefix of view caches and cache-blocks also carries
+# the serializer (i: igbinary, p: PHP), so processes that serialize differently
+# never read each other's entries; a clear removes the entries of both.
 InstallationHash=auto
 
 # Default TTL in seconds for cache entries when no expiry is specified.
