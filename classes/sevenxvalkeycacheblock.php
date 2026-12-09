@@ -38,6 +38,12 @@ class sevenxValkeyCacheBlock
      */
     private $enabled = false;
 
+    /** The state `enabled` returns to at the start of every request: true once the connection was made. */
+    private $configuredEnabled = false;
+
+    /** Identifier of the request served last (REQUEST_TIME_FLOAT), see forRequest() */
+    private $request = '';
+
     private $host;
     private $port;
     private $db;
@@ -139,6 +145,7 @@ class sevenxValkeyCacheBlock
             }
             $this->redis->setOption( Redis::OPT_SERIALIZER, $serializer );
             $this->enabled = true;
+            $this->configuredEnabled = true;
         }
         catch ( Exception $e )
         {
@@ -146,6 +153,7 @@ class sevenxValkeyCacheBlock
             $this->redis = null;
             $this->enabled = false;
         }
+        $this->request = self::currentRequest();
     }
 
     /**
@@ -196,6 +204,8 @@ class sevenxValkeyCacheBlock
         $block = ( new ReflectionClass( __CLASS__ ) )->newInstanceWithoutConstructor();
         $block->redis = $redis;
         $block->enabled = true;
+        $block->configuredEnabled = true;
+        $block->request = self::currentRequest();
         $block->prefix = isset( $settings['prefix'] ) ? $settings['prefix'] : 'test:';
         $block->defaultTtl = isset( $settings['ttl'] ) ? (int) $settings['ttl'] : 3600;
         $block->lockTtl = isset( $settings['lockTtl'] ) ? (int) $settings['lockTtl'] : 30;
@@ -217,7 +227,32 @@ class sevenxValkeyCacheBlock
         {
             self::$instance = new self();
         }
+        self::$instance->forRequest();
         return self::$instance;
+    }
+
+    private static function currentRequest()
+    {
+        return isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (string) $_SERVER['REQUEST_TIME_FLOAT'] : '';
+    }
+
+    /**
+     * Starts the per-request state again when a new request is served. A worker that outlives requests (FrankenPHP,
+     * RoadRunner, Swoole) keeps this object, so what was read in an earlier request must not be served in a later
+     * one: another process may have changed the entry in between. Drops the in-memory copy and the prefetch state
+     * and puts the enabled flag back to its configured value, so a server failure in one request does not switch the
+     * cache off for the worker for good. Does nothing while the request identifier is unchanged.
+     */
+    public function forRequest()
+    {
+        $request = self::currentRequest();
+        if ( $this->request === $request )
+            return;
+        $this->request = $request;
+        $this->localCache = array();
+        $this->prefetchedNodes = array();
+        $this->prefetchedSubtrees = array();
+        $this->enabled = $this->configuredEnabled;
     }
 
     public function isEnabled()
