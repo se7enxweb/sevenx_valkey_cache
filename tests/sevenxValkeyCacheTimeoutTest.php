@@ -42,6 +42,7 @@ class sevenxValkeyCacheTimeoutTest extends PHPUnit\Framework\TestCase
         sevenxValkeyCacheBlock::connectTo( $r, 'h', 1, false, 1.0, 2.0 );
     }
 
+    /** @dataProvider settings (PHPUnit 9; PHPUnit 10 and later read the attribute) */
     #[PHPUnit\Framework\Attributes\DataProvider( "settings" )]
     public function testTimeoutSetting( $value, $expected )
     {

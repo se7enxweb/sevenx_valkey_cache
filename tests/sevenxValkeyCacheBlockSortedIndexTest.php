@@ -67,6 +67,7 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         return $this->block( $settings + array( 'phpredisVersion' => $phpredis ) );
     }
 
+    /** @dataProvider serverModes (PHPUnit 9; PHPUnit 10 and later read the attribute) */
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
     public function testAShortEntryWrittenLaterDoesNotShortenTheIndex( $expireGt, $phpredis )
     {
@@ -80,6 +81,7 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         $this->assertGreaterThanOrEqual( 3540, $this->redis->ttl( 'test:zidx:node:5' ) );
     }
 
+    /** @dataProvider serverModes (PHPUnit 9; PHPUnit 10 and later read the attribute) */
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
     public function testALongerEntryWrittenLaterExtendsTheIndex( $expireGt, $phpredis )
     {
@@ -91,6 +93,7 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 3600, $this->redis->ttl( 'test:zidx:subtree:7' ) );
     }
 
+    /** @dataProvider serverModes (PHPUnit 9; PHPUnit 10 and later read the attribute) */
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
     public function testShortEntryAfterLongEntry( $expireGt, $phpredis )
     {
@@ -109,6 +112,7 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
      * The case seen on a blog listing: many variants of one node written with the long view TTL, then one with a short
      * cache-block TTL. Before 1.0.2.14 that last write cut the index to its own TTL; once it had gone the index was gone
      * with it, and a purge of the node found only what was written after, leaving every older variant in place.
+     * @dataProvider serverModes
      */
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
     public function testAShortWriteAfterManyLongOnesLeavesEveryVariantPurgeable( $expireGt, $phpredis )
@@ -129,6 +133,7 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         $this->assertSame( array(), $this->redis->keys() );
     }
 
+    /** @dataProvider serverModes (PHPUnit 9; PHPUnit 10 and later read the attribute) */
     #[PHPUnit\Framework\Attributes\DataProvider( 'serverModes' )]
     public function testBusyNodeKeepsNoMemberExpiredBeforeTheLastWrite( $expireGt, $phpredis )
     {
@@ -262,6 +267,7 @@ class sevenxValkeyCacheBlockSortedIndexTest extends PHPUnit\Framework\TestCase
         return array( 'ZADD' => array( 'zadd' ), 'ZREMRANGEBYSCORE' => array( 'zremrangebyscore' ), 'EVAL' => array( 'eval' ) );
     }
 
+    /** @dataProvider failingSlots (PHPUnit 9; PHPUnit 10 and later read the attribute) */
     #[PHPUnit\Framework\Attributes\DataProvider( 'failingSlots' )]
     public function testAFailedIndexCommandInThePipelineSwitchesOff( $command )
     {
