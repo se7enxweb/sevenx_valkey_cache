@@ -44,6 +44,12 @@ class sevenxValkeyCacheBlock
     /** Identifier of the request served last (REQUEST_TIME_FLOAT), see forRequest() */
     private $request = '';
 
+    /** Whether the settings were read, so that forRequest() may connect again */
+    private $canConnect = false;
+
+    /** @var callable|null replaces openConnection(); only forTests() sets it */
+    private $connector = null;
+
     private $host;
     private $port;
     private $db;
@@ -167,28 +173,24 @@ class sevenxValkeyCacheBlock
         if ( $this->lockTtl <= 0 )
             $this->lockTtl = 30;
 
-        $this->redis = new Redis();
+        $this->canConnect = true;
+        $this->connect();
+        $this->request = self::currentRequest();
+    }
+
+    /**
+     * Connects to the server and switches the cache on, or logs the failure and leaves it off. Called by the
+     * constructor and, while there is no connection, by forRequest(): a worker that outlives requests would otherwise
+     * stay without a cache for its lifetime after one failed connect.
+     */
+    private function connect()
+    {
         try
         {
-            self::connectTo( $this->redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
-            $this->redis->select( $this->db );
-
-            $serializer = Redis::SERIALIZER_NONE;
-            if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
-            {
-                $serializer = Redis::SERIALIZER_IGBINARY;
-            }
-            elseif ( defined( 'Redis::SERIALIZER_PHP' ) )
-            {
-                $serializer = Redis::SERIALIZER_PHP;
-            }
-            $this->redis->setOption( Redis::OPT_SERIALIZER, $serializer );
-            // entries are kept apart by serializer: a process with the other one cannot read them
-            $this->serializerMarker = self::serializerMarker( $serializer );
-            $this->prefix .= $this->serializerMarker . ':';
+            $this->redis = $this->connector !== null ? call_user_func( $this->connector ) : $this->openConnection();
             $this->enabled = true;
             $this->configuredEnabled = true;
-            $this->releaseAtShutdown = true;
+            $this->releaseAtShutdown = $this->connector === null;
         }
         catch ( Exception $e )
         {
@@ -196,7 +198,35 @@ class sevenxValkeyCacheBlock
             $this->redis = null;
             $this->enabled = false;
         }
-        $this->request = self::currentRequest();
+    }
+
+    /**
+     * Opens the primary connection, selects the database and sets the serializer. The key prefix gets the serializer
+     * marker only once everything succeeded, so a failed attempt can be repeated.
+     *
+     * @return Redis
+     * @throws Exception when the server cannot be reached or refuses a command
+     */
+    private function openConnection()
+    {
+        $redis = new Redis();
+        self::connectTo( $redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
+        $redis->select( $this->db );
+
+        $serializer = Redis::SERIALIZER_NONE;
+        if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
+        {
+            $serializer = Redis::SERIALIZER_IGBINARY;
+        }
+        elseif ( defined( 'Redis::SERIALIZER_PHP' ) )
+        {
+            $serializer = Redis::SERIALIZER_PHP;
+        }
+        $redis->setOption( Redis::OPT_SERIALIZER, $serializer );
+        // entries are kept apart by serializer: a process with the other one cannot read them
+        $this->serializerMarker = self::serializerMarker( $serializer );
+        $this->prefix .= $this->serializerMarker . ':';
+        return $redis;
     }
 
     /**
@@ -232,21 +262,26 @@ class sevenxValkeyCacheBlock
      * Builds an enabled instance around an existing connection object, without reading any INI file and without
      * touching the singleton. For tests, which run without the Exponential kernel and hand in a fake connection.
      *
-     * @param object $redis the connection (primary and reader)
+     * @param object|null $redis the connection (primary and reader); null starts without one, as after a failed
+     *                           connect, and then 'connector' is needed to connect later
      * @param array $settings optional: 'prefix' (ending in ':'), 'ttl', 'lockTtl', 'localCache' (bool),
      *                        'prefetchMaxKeys', 'maxRetries', 'retryDelay' (microseconds), 'prefixes' (what
      *                        installationPrefixes() returns; default: the own prefix only), 'logger' (callable
      *                        taking the message of each logged error; default: eZDebug), 'clock' (callable returning
      *                        the current time in seconds; default: microtime()), 'phpredisVersion' (default: that
-     *                        of the loaded redis extension, or '6.0.0' without one: the stand-in has no such limit)
+     *                        of the loaded redis extension, or '6.0.0' without one: the stand-in has no such limit),
+     *                        'connector' (callable returning a connection or throwing; used by forRequest() to
+     *                        connect while there is none)
      * @return sevenxValkeyCacheBlock
      */
     public static function forTests( $redis, array $settings = array() )
     {
         $block = ( new ReflectionClass( __CLASS__ ) )->newInstanceWithoutConstructor();
         $block->redis = $redis;
-        $block->enabled = true;
-        $block->configuredEnabled = true;
+        $block->enabled = $redis !== null;
+        $block->configuredEnabled = $redis !== null;
+        $block->connector = isset( $settings['connector'] ) ? $settings['connector'] : null;
+        $block->canConnect = $block->connector !== null;
         $block->request = self::currentRequest();
         $block->prefix = isset( $settings['prefix'] ) ? $settings['prefix'] : 'test:';
         $block->defaultTtl = isset( $settings['ttl'] ) ? (int) $settings['ttl'] : 3600;
@@ -300,6 +335,8 @@ class sevenxValkeyCacheBlock
         $this->localCache = array();
         $this->prefetchedNodes = array();
         $this->prefetchedSubtrees = array();
+        if ( $this->redis === null && $this->canConnect )
+            $this->connect();
         $this->enabled = $this->configuredEnabled;
         $this->expireGt = null;
         $this->releaseHeldLocks();
@@ -631,7 +668,19 @@ class sevenxValkeyCacheBlock
         // A writer that does not hold the lock (it gave up waiting) leaves the lock of the generating request alone.
         $locks = $this->takeHeldLocksOf( array( $key ) );
         if ( $locks )
-            $this->call( 'unlock', function () use ( $locks ) { $this->releaseLocks( $locks ); return true; }, false );
+        {
+            // The entry is written: a lock that cannot be released (it expires with its TTL) must not switch the cache
+            // off for the rest of the request, so this is logged and not run through call().
+            try
+            {
+                $this->releaseLocks( $locks );
+            }
+            catch ( \Throwable $e )
+            {
+                $this->logError( "Valkey cache: the generation lock could not be released after a write (key prefix '" . $this->prefix
+                                 . "'), it expires with its TTL: " . get_class( $e ) . ': ' . $e->getMessage() );
+            }
+        }
 
         if ( $this->useLocalCache )
         {

@@ -327,4 +327,19 @@ class sevenxValkeyCacheBlockLockTokenTest extends PHPUnit\Framework\TestCase
         $worker->releaseHeldLocks();
         $this->assertSame( 0, $this->redis->callCount() );
     }
+
+    public function testAFailingLockReleaseAfterASuccessfulWriteDoesNotSwitchTheCacheOff()
+    {
+        $block = $this->block();
+        $block->get( 'k', true );
+        $this->assertNotSame( array(), $this->redis->callsTo( 'set' ), 'the lock was taken' );
+        $this->redis->failOnCommand( 'eval', 1 );
+
+        $this->assertTrue( $block->put( 'k', 'v' ) );
+
+        $this->assertTrue( $block->isEnabled() );
+        $this->assertSame( 'v', $this->redis->get( $block->cacheKeysToKey( 'k' ) ) );
+        $this->assertNotSame( array(), $this->errors, 'the failure is logged' );
+        $this->assertTrue( $block->put( 'k2', 'w' ), 'later writes of the request still go to the server' );
+    }
 }

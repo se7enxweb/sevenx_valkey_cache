@@ -47,11 +47,9 @@ class sevenxValkeyCacheHandler implements ezpStaticCache
             return;
         }
 
+        // No isEnabled() check here: a purge that cannot run (cache off, server down) logs what it did not purge,
+        // and only these calls know the affected nodes.
         $cache = $this->cache();
-        if ( !$cache->isEnabled() )
-        {
-            return;
-        }
 
         // Purge by every node on the path from the root to each changed node, for every location of the object.
         // This covers cache blocks that use subtree_expiry on any ancestor. The root node is skipped, like

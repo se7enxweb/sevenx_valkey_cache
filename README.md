@@ -160,6 +160,9 @@ number of INI files it reads:
 * Every array expires after `IniTTL` seconds plus a random part of up to
   `IniTTLJitter`, so arrays written together never all expire in the same
   second.
+* The installation hash of the INI cache (`InstallationHash=auto`) takes the database server, port and name from
+  `[DatabaseSettings]` in the global `settings/override/site.ini.append.php` only, as the INI cache runs before
+  any siteaccess is known. A database set only in a siteaccess file is not part of the hash.
 * `IniSharedAcrossHosts=enabled` keeps one copy for all web hosts of the
   installation, instead of one per host name. A compiled INI file is the same
   for every host of a siteaccess.
@@ -310,7 +313,9 @@ eZINI reads them by this extension's class name):
 caches and node-expiry entries of those nodes go through the node index, and
 the subtree-expiry entries of the nodes and their path up to the root through
 the subtree index. A site with `sevenxValkeyCacheHandler` as its static cache
-handler is cleared by that handler and not a second time.
+handler is cleared by that handler and not a second time. The root node (id 1) is
+never purged by subtree, as in the core subtree cache; an entry that expires with node 1 is purged
+by its TTL, by a clear, or by `purgeBySubTree( 1 )` called directly.
 
 Only the keys of this installation (its `KeyPrefix` and `InstallationHash`) are
 touched. Without the PHP redis extension, or with Valkey not answering, nothing

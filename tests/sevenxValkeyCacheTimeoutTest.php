@@ -14,16 +14,16 @@ class sevenxValkeyCacheTimeoutTest extends PHPUnit\Framework\TestCase
     public function testConnectReceivesTheConnectTimeout()
     {
         $r = new InMemoryRedis();
-        sevenxValkeyCacheBlock::connectTo( $r, 'cache.local', 6380, false, 1.5, 2.5 );
-        $this->assertSame( array( array( 'connect', array( 'cache.local', 6380, 1.5 ) ) ), $r->callsTo( 'connect' ) );
+        sevenxValkeyCacheBlock::connectTo( $r, 'cache.example.com', 6380, false, 1.5, 2.5 );
+        $this->assertSame( array( array( 'connect', array( 'cache.example.com', 6380, 1.5 ) ) ), $r->callsTo( 'connect' ) );
         $this->assertSame( array(), $r->callsTo( 'pconnect' ) );
     }
 
     public function testPersistentConnectReceivesTheConnectTimeout()
     {
         $r = new InMemoryRedis();
-        sevenxValkeyCacheBlock::connectTo( $r, 'cache.local', 6380, true, 1.5, 2.5 );
-        $this->assertSame( array( array( 'pconnect', array( 'cache.local', 6380, 1.5 ) ) ), $r->callsTo( 'pconnect' ) );
+        sevenxValkeyCacheBlock::connectTo( $r, 'cache.example.com', 6380, true, 1.5, 2.5 );
+        $this->assertSame( array( array( 'pconnect', array( 'cache.example.com', 6380, 1.5 ) ) ), $r->callsTo( 'pconnect' ) );
         $this->assertSame( array(), $r->callsTo( 'connect' ) );
     }
 

@@ -19,8 +19,8 @@ class sevenxValkeyCacheBlockInstallationPrefixesTest extends PHPUnit\Framework\T
 
     public function testTheAutoHashIsOfDatabaseServerPortNameSiteNameAndRoot()
     {
-        $this->assertSame( substr( hash( 'sha256', 'db1.local|5432|xa_alpha|Site|/var/www/site' ), 0, 12 ),
-                           sevenxValkeyCacheBlock::installationHash( 'db1.local', '5432', 'xa_alpha', 'Site', '/var/www/site' ) );
+        $this->assertSame( substr( hash( 'sha256', 'db1.example.com|5432|xa_alpha|Site|/var/www/site' ), 0, 12 ),
+                           sevenxValkeyCacheBlock::installationHash( 'db1.example.com', '5432', 'xa_alpha', 'Site', '/var/www/site' ) );
         $this->assertSame( substr( hash( 'sha256', '||||/var/www/site' ), 0, 12 ),
                            sevenxValkeyCacheBlock::installationHash( '', '', ' ', '', '/var/www/site' ),
                            'no database and no site name: still a hash, of the root, the same for every web host' );

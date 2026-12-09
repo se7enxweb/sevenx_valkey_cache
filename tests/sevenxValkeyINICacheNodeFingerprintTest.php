@@ -64,12 +64,12 @@ class sevenxValkeyINICacheNodeFingerprintTest extends PHPUnit\Framework\TestCase
         $m = new ReflectionMethod( 'sevenxValkeyINICache', 'computeInstallationHash' );
         if ( PHP_VERSION_ID < 80100 ) $m->setAccessible( true );
         $c = ( new ReflectionClass( 'sevenxValkeyINICache' ) )->newInstanceWithoutConstructor();
-        $_SERVER['HTTP_HOST'] = 'www.example.org';
+        $_SERVER['HTTP_HOST'] = 'www.example.com';
         $production = $m->invoke( $c, true, 'db-prod|3306|exp' );
         $perHost = $m->invoke( $c, false, 'db-prod|3306|exp' );
         $this->assertNotSame( $production, $m->invoke( $c, true, 'db-staging|3306|exp' ), 'staging and production on one Valkey: apart' );
         $this->assertNotSame( $perHost, $m->invoke( $c, false, 'db-staging|3306|exp' ) );
-        $_SERVER['HTTP_HOST'] = 'admin.example.org';
+        $_SERVER['HTTP_HOST'] = 'admin.example.com';
         $this->assertSame( $production, $m->invoke( $c, true, 'db-prod|3306|exp' ), 'shared across hosts as before' );
         $this->assertNotSame( $perHost, $m->invoke( $c, false, 'db-prod|3306|exp' ), 'per host as before' );
         unset( $_SERVER['HTTP_HOST'] );

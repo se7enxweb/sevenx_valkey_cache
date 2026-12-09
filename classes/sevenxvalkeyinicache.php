@@ -557,8 +557,8 @@ class sevenxValkeyINICache
         try
         {
             // 1.0.2.5: a new random generation, not a counter: a deleted key that starts again at 1 met old entries
-            $this->rawSet( $this->generationKey(), self::newGeneration() );
-            return true;
+            // false is an error reply of the server (an exception is thrown for a connection that fails)
+            return $this->rawSet( $this->generationKey(), self::newGeneration() ) !== false;
         }
         catch ( Exception $e )
         {

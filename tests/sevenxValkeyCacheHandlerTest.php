@@ -160,4 +160,35 @@ class sevenxValkeyCacheHandlerTest extends PHPUnit\Framework\TestCase
         $this->assertSame( array( array( 62 ) ), $this->handler->lookups );
         $this->assertFalse( $this->cached( 'sub' ) );
     }
+
+    public function testPurgeWithTheCacheSwitchedOffLogsTheAffectedNodes()
+    {
+        $errors = array();
+        $store = sevenxValkeyCacheBlock::forTests( null, array( 'logger' => function ( $m ) use ( &$errors ) { $errors[] = $m; } ) );
+        $this->assertFalse( $store->isEnabled() );
+        $this->handler->store = $store;
+        $this->handler->paths = array( 62 => '/1/2/60/62/' );
+
+        $this->handler->generateNodeListCache( array( 62 ) );
+
+        $text = implode( "\n", $errors );
+        foreach ( array( 'subtree 2', 'subtree 60', 'subtree 62', 'node 62' ) as $what )
+            $this->assertStringContainsString( 'not purged: ' . $what, $text );
+        $this->assertStringNotContainsString( 'subtree 1', str_replace( 'subtree 1' . '0', '', $text ), 'the root is not purged' );
+    }
+
+    public function testPurgeAfterTheServerFailedEarlierInTheRequestLogsTheAffectedNodes()
+    {
+        $errors = array();
+        $store = sevenxValkeyCacheBlock::forTests( $this->redis, array( 'logger' => function ( $m ) use ( &$errors ) { $errors[] = $m; } ) );
+        $this->redis->failOnCommand( 'get', 1 );
+        $store->get( 'k', false );
+        $this->assertFalse( $store->isEnabled() );
+        $errors = array();
+        $this->handler->store = $store;
+
+        $this->handler->generateNodeListCache( array( 7 ) );
+
+        $this->assertStringContainsString( 'not purged: node 7', implode( "\n", $errors ) );
+    }
 }

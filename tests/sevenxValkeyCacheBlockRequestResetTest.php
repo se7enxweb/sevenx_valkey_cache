@@ -122,4 +122,51 @@ class sevenxValkeyCacheBlockRequestResetTest extends PHPUnit\Framework\TestCase
 
         $this->assertFalse( $worker->isEnabled() );
     }
+
+    public function testAWorkerWithoutAConnectionConnectsAgainInTheNextRequest()
+    {
+        // starts as after a failed first connect: no connection
+        $attempts = 0;
+        $redis = $this->redis;
+        $worker = sevenxValkeyCacheBlock::forTests( null, array(
+            'logger' => function ( $m ) {},
+            'connector' => function () use ( &$attempts, $redis ) {
+                ++$attempts;
+                return $redis;
+            },
+        ) );
+        $this->assertFalse( $worker->isEnabled() );
+        $this->assertFalse( $worker->put( 'k', 'v' ) );
+
+        $worker->forRequest();
+        $this->assertSame( 0, $attempts, 'the same request does not connect' );
+
+        $this->nextRequest( $worker );
+        $this->assertSame( 1, $attempts );
+        $this->assertTrue( $worker->isEnabled() );
+        $this->assertTrue( $worker->put( 'k', 'v' ) );
+        $this->assertSame( 'v', $worker->get( 'k', false ) );
+
+        $this->nextRequest( $worker );
+        $this->assertSame( 1, $attempts, 'with a connection there is no further connect' );
+    }
+
+    public function testAFailedReconnectStaysOffUntilTheNextRequest()
+    {
+        $attempts = 0;
+        $worker = sevenxValkeyCacheBlock::forTests( null, array(
+            'logger' => function ( $m ) {},
+            'connector' => function () use ( &$attempts ) {
+                ++$attempts;
+                throw new RedisException( 'refused' );
+            },
+        ) );
+
+        $this->nextRequest( $worker );
+        $this->assertFalse( $worker->isEnabled() );
+        $worker->forRequest();
+        $this->assertSame( 1, $attempts );
+        $this->nextRequest( $worker );
+        $this->assertSame( 2, $attempts );
+    }
 }

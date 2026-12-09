@@ -19,7 +19,8 @@ class sevenxValkeyINICacheClearTestRedis
     public $scans = 0;
     public $calls = array();
     public function get( $k ) { $this->calls[] = 'get'; return isset( $this->data[$k] ) ? $this->data[$k] : false; }
-    public function set( $k, $v, $o = null ) { $this->calls[] = 'set'; $this->data[$k] = $v; $this->ttls[$k] = is_array( $o ) && isset( $o['ex'] ) ? $o['ex'] : null; return true; }
+    public $failSet = false;
+    public function set( $k, $v, $o = null ) { $this->calls[] = 'set'; if ( $this->failSet ) return false; $this->data[$k] = $v; $this->ttls[$k] = is_array( $o ) && isset( $o['ex'] ) ? $o['ex'] : null; return true; }
     public $ttls = array();
     public function incr( $k ) { $this->calls[] = 'incr'; $this->data[$k] = ( isset( $this->data[$k] ) ? (int)$this->data[$k] : 0 ) + 1; return $this->data[$k]; }
     public function hGet( $k, $f ) { $this->calls[] = 'hget'; return isset( $this->data[$k][$f] ) ? $this->data[$k][$f] : false; }
@@ -84,6 +85,16 @@ class sevenxValkeyINICacheClearTest extends PHPUnit\Framework\TestCase
             $this->assertFalse( $c->load( '/var/cache/ini/site.php' ), $h );
         }
         $this->assertSame( 0, $this->redis->scans, 'clear() must never scan the shared key prefix' );
+    }
+
+    public function testClearReportsFailureWhenTheServerAnswersTheNewGenerationWithAnError()
+    {
+        $_SERVER['REQUEST_TIME_FLOAT'] = '950.1';
+        $c = $this->host( 'aaaaaaaaaaaaaaaa' );
+        $c->save( '/var/cache/ini/site.php', array( 'v' => 1 ) );
+        $this->redis->failSet = true;
+
+        $this->assertFalse( $c->clear() );
     }
 
     public function testClearLeavesOtherInstallationsAndOtherCachesAlone()
