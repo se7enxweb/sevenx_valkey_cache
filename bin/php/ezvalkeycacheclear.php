@@ -218,7 +218,7 @@ function flushValkeyCache( eZCLI $cli, $dryRun = false )
 
 
 /**
- * Read the extension's valkeycache.ini.append.php directly so this script works
+ * Read the extension's valkeycache.ini.append.php and the global override directly so this script works
  * even when the sevenx_valkey_cache extension is disabled and its settings are
  * not loaded through eZINI.
  */
@@ -231,48 +231,8 @@ function valkeyCacheSettings()
         'KeyPrefix' => 'sevenx_valkey_cache:',
     );
 
-    $file = __DIR__ . '/../../settings/valkeycache.ini.append.php';
-    if ( !file_exists( $file ) )
-    {
-        return $defaults;
-    }
+    // Required directly: this script runs while the extension is disabled, so no autoload knows the class.
+    require_once __DIR__ . '/../../classes/sevenxvalkeycachesettingsfile.php';
 
-    $content = file_get_contents( $file );
-    if ( $content === false )
-    {
-        return $defaults;
-    }
-
-    // Strip the PHP wrapper used by eZ Publish .ini.append.php files.
-    $content = preg_replace( '@^\s*<\?php\s*/\*\s*#\?ini[^\n]*\n@', '', $content );
-    $content = preg_replace( '@\s*\*/\s*\?>\s*$@', '', $content );
-
-    // PHP 8's parse_ini_string does not accept # as a comment character.
-    $lines = explode( "\n", $content );
-    $clean = array();
-    foreach ( $lines as $line )
-    {
-        $line = preg_replace( '/^\s*#.*$/', '', $line );
-        if ( trim( $line ) !== '' )
-        {
-            $clean[] = $line;
-        }
-    }
-    $content = implode( "\n", $clean );
-
-    $parsed = @parse_ini_string( $content, false, INI_SCANNER_RAW );
-    if ( $parsed === false )
-    {
-        return $defaults;
-    }
-
-    foreach ( $parsed as $key => $value )
-    {
-        if ( isset( $defaults[$key] ) )
-        {
-            $defaults[$key] = $value;
-        }
-    }
-
-    return $defaults;
+    return sevenxValkeyCacheSettingsFile::read( $defaults, eZSys::rootDir() );
 }

@@ -160,7 +160,7 @@ class sevenxValkeyINICache
     }
 
     /**
-     * Read valkeycache.ini directly to avoid recursion through eZINI.
+     * Read valkeycache.ini directly to avoid recursion through eZINI: the extension's file, then the global override.
      */
     private function rawSettings()
     {
@@ -170,7 +170,7 @@ class sevenxValkeyINICache
             'Database'         => 0,
             'KeyPrefix'        => 'sevenx_valkey_cache:',
             'InstallationHash' => 'auto',
-            'IniCache'         => 'disabled',
+            'IniCache'         => 'enabled',
             'DefaultTTL'       => 3600,
             'Persistent'       => 'disabled',
             'IniLocalCache'    => 'enabled',
@@ -184,41 +184,10 @@ class sevenxValkeyINICache
             'ReadTimeout'      => 2.0,
         );
 
-        $file = __DIR__ . '/../../../' . self::INI_FILE;
-        if ( !file_exists( $file ) )
-            return $defaults;
+        if ( !class_exists( 'sevenxValkeyCacheSettingsFile' ) )
+            require_once __DIR__ . '/sevenxvalkeycachesettingsfile.php';
 
-        $content = file_get_contents( $file );
-        if ( $content === false )
-            return $defaults;
-
-        // Strip the PHP wrapper used by eZ Publish .ini.append.php files
-        $content = preg_replace( '@^\s*<\?php\s*/\*\s*#\?ini[^\n]*\n@', '', $content );
-        $content = preg_replace( '@\s*\*/\s*\?>\s*$@', '', $content );
-
-        // PHP 8's parse_ini_string does not accept # as a comment character,
-        // while eZ Publish .ini files commonly use it. Remove # comments first.
-        $lines = explode( "\n", $content );
-        $clean = array();
-        foreach ( $lines as $line )
-        {
-            $line = preg_replace( '/^\s*#.*$/', '', $line );
-            if ( trim( $line ) !== '' )
-                $clean[] = $line;
-        }
-        $content = implode( "\n", $clean );
-
-        $parsed = @parse_ini_string( $content, false, INI_SCANNER_RAW );
-        if ( $parsed === false )
-            return $defaults;
-
-        foreach ( $parsed as $key => $value )
-        {
-            if ( isset( $defaults[$key] ) )
-                $defaults[$key] = $value;
-        }
-
-        return $defaults;
+        return sevenxValkeyCacheSettingsFile::read( $defaults, self::installationRoot() );
     }
 
     /**
