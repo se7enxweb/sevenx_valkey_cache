@@ -9,6 +9,12 @@ Database=0
 # Host when it does not answer; writes, locks and clears always go to Host. Empty: everything goes to Host.
 ReadHost=
 ReadPort=6379
+# Seconds to wait for a connection to Host (and ReadHost) to be made; a server that accepts no packets then costs
+# a request at most this long, and the request carries on without the cache. A float; zero, negative or empty
+# means the default.
+ConnectTimeout=1.0
+# Seconds to wait for a reply once connected (a stalled server). A float; zero, negative or empty means the default.
+ReadTimeout=2.0
 
 # Prefix applied to every key written by this extension. Keep it unique per
 # installation when several sites share a single Redis/Valkey instance.

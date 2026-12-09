@@ -16,6 +16,7 @@
 class InMemoryRedis
 {
     const OPT_SERIALIZER = 1;
+    const OPT_READ_TIMEOUT = 3;
     const SERIALIZER_NONE = 0;
     const SERIALIZER_PHP = 1;
     const PIPELINE = 2;

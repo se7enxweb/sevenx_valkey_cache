@@ -88,6 +88,10 @@ class sevenxValkeyCacheBlock
      * @var int
      */
     private $retryDelay = 100000;
+    /** seconds to wait for a connection to be made */
+    private $connectTimeout = 1.0;
+    /** seconds to wait for a reply once connected */
+    private $readTimeout = 2.0;
 
     private function __construct()
     {
@@ -115,6 +119,8 @@ class sevenxValkeyCacheBlock
         $this->prefetchMaxKeys = max( 0, $this->iniInt( $ini, 'ValkeyCacheSettings', 'PrefetchMaxKeys', 32 ) );
         $this->readHost = trim( $this->iniString( $ini, 'ValkeyCacheSettings', 'ReadHost', '' ) );
         $this->readPort = $this->iniInt( $ini, 'ValkeyCacheSettings', 'ReadPort', 6379 );
+        $this->connectTimeout = self::timeoutSetting( $this->iniString( $ini, 'ValkeyCacheSettings', 'ConnectTimeout', '' ), 1.0 );
+        $this->readTimeout = self::timeoutSetting( $this->iniString( $ini, 'ValkeyCacheSettings', 'ReadTimeout', '' ), 2.0 );
 
         if ( $this->defaultTtl <= 0 )
             $this->defaultTtl = 3600;
@@ -124,14 +130,7 @@ class sevenxValkeyCacheBlock
         $this->redis = new Redis();
         try
         {
-            if ( $this->persistent )
-            {
-                $this->redis->pconnect( $this->host, $this->port );
-            }
-            else
-            {
-                $this->redis->connect( $this->host, $this->port );
-            }
+            self::connectTo( $this->redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
             $this->redis->select( $this->db );
 
             $serializer = Redis::SERIALIZER_NONE;
@@ -173,10 +172,7 @@ class sevenxValkeyCacheBlock
         try
         {
             $r = new Redis();
-            if ( $this->persistent )
-                $r->pconnect( $this->readHost, $this->readPort, 0.5 );
-            else
-                $r->connect( $this->readHost, $this->readPort, 0.5 );
+            self::connectTo( $r, $this->readHost, $this->readPort, $this->persistent, $this->connectTimeout, $this->readTimeout );
             $r->select( $this->db );
             $r->setOption( Redis::OPT_SERIALIZER, $this->redis->getOption( Redis::OPT_SERIALIZER ) );
             $this->reader = $r;
@@ -942,6 +938,46 @@ class sevenxValkeyCacheBlock
                 return $value;
         }
         return $default;
+    }
+
+    /**
+     * Opens a connection with a bounded connect time and read time, so a server that accepts no packets costs a
+     * request at most the connect timeout (the caller then continues without the cache) and a stalled reply at most
+     * the read timeout.
+     *
+     * @param object $redis a Redis connection (or a stand-in)
+     * @param string $host
+     * @param int $port
+     * @param bool $persistent use pconnect()
+     * @param float $connectTimeout seconds
+     * @param float $readTimeout seconds
+     * @throws Exception whatever the connection throws
+     */
+    public static function connectTo( $redis, $host, $port, $persistent, $connectTimeout, $readTimeout )
+    {
+        if ( $persistent )
+            $redis->pconnect( $host, $port, (float)$connectTimeout );
+        else
+            $redis->connect( $host, $port, (float)$connectTimeout );
+        // Redis::OPT_READ_TIMEOUT is 3 in phpredis; written as a value where the class constant may not exist
+        $option = defined( 'Redis::OPT_READ_TIMEOUT' ) ? constant( 'Redis::OPT_READ_TIMEOUT' ) : 3;
+        $redis->setOption( $option, (float)$readTimeout );
+    }
+
+    /**
+     * A timeout setting in seconds: a positive number as a float, anything else (empty, text, zero, negative) the default.
+     *
+     * @param mixed $value
+     * @param float $default
+     * @return float
+     */
+    public static function timeoutSetting( $value, $default )
+    {
+        if ( is_array( $value ) )
+            $value = reset( $value );
+        if ( is_numeric( $value ) && (float)$value > 0 )
+            return (float)$value;
+        return (float)$default;
     }
 
     private function iniString( $ini, $section, $variable, $default )

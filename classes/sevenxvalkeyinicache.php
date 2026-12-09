@@ -63,6 +63,8 @@ class sevenxValkeyINICache
     private $readHost = '';
     private $readPort = 6379;
     private $connectArgs = array();
+    private $connectTimeout = 1.0;
+    private $readTimeout = 2.0;
     /** Redis::SERIALIZER_NONE (0), written as its value: a constant of Redis here is a fatal error where the PHP redis extension is missing */
     private $serializer = 0;
 
@@ -94,6 +96,8 @@ class sevenxValkeyINICache
         {
             return;
         }
+        if ( !class_exists( 'sevenxValkeyCacheBlock' ) )
+            require_once __DIR__ . '/sevenxvalkeycacheblock.php';
 
         $settings = $this->rawSettings();
         if ( $settings['IniCache'] !== 'enabled' )
@@ -126,14 +130,15 @@ class sevenxValkeyINICache
         $this->readHost = trim( (string) $settings['ReadHost'] );
         $this->readPort = (int) $settings['ReadPort'];
         $this->connectArgs = array( $host, $port, $db, $settings['Persistent'] === 'enabled' );
+        $this->connectTimeout = sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 );
+        $this->readTimeout = sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 );
 
         try
         {
             $this->redis = new Redis();
-            if ( $settings['Persistent'] === 'enabled' )
-                $this->redis->pconnect( $host, $port );
-            else
-                $this->redis->connect( $host, $port );
+            sevenxValkeyCacheBlock::connectTo( $this->redis, $host, $port, $settings['Persistent'] === 'enabled',
+                sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 ),
+                sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 ) );
             $this->redis->select( $db );
 
             if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
@@ -175,6 +180,8 @@ class sevenxValkeyINICache
             'IniTTLJitter'     => 8640,
             'ReadHost'         => '',
             'ReadPort'         => 6379,
+            'ConnectTimeout'   => 1.0,
+            'ReadTimeout'      => 2.0,
         );
 
         $file = __DIR__ . '/../../../' . self::INI_FILE;
@@ -376,10 +383,7 @@ class sevenxValkeyINICache
         try
         {
             $r = new Redis();
-            if ( $persistent )
-                $r->pconnect( $this->readHost, $this->readPort, 0.5 );
-            else
-                $r->connect( $this->readHost, $this->readPort, 0.5 );
+            sevenxValkeyCacheBlock::connectTo( $r, $this->readHost, $this->readPort, $persistent, $this->connectTimeout, $this->readTimeout );
             $r->select( (int) $db );
             $r->setOption( Redis::OPT_SERIALIZER, $this->serializer );
             $this->reader = $r;
