@@ -55,8 +55,10 @@ extension relies on both:
   static cache handler must override it, or content changes there will not purge the Valkey entries by node.
 * `ContentSettings` `ViewCacheTweaks[global]=ignore_userroles;...` is set without any check of the kernel. It keeps
   the user's roles out of the view cache key, which is only safe with a kernel that keeps signed-in visitors out of
-  the shared view cache (the guard in `doc/kernel_content_view.patch`, in the Exponential 6.0.15 line
-  since 6fc5e24e2f). On a kernel without that guard remove the `ViewCacheTweaks` lines.  The current rollout (which kernels are already patched) is
+  the shared view cache (the guard in `doc/kernel_content_view.patch`, in the Exponential 6.0.15 line).
+  On a kernel without that guard remove the `ViewCacheTweaks` lines.
+
+The current rollout (which kernels are already patched) is
 tracked in `/root/bin/doc/SEVENX_VALKEY_CACHE_ROLLOUT.md`.
 
 ## Installation
@@ -96,8 +98,10 @@ Then activate the extension and regenerate autoloads as described above.
 
 Configure the Redis/Valkey connection in `settings/override/valkeycache.ini.append.php`. The extension reads its
 own `settings/valkeycache.ini.append.php` and then this global override (the override wins) directly from disk, because
-the INI cache and the clear script run before any siteaccess exists. **Siteaccess-specific values of
-`[ValkeyCacheSettings]` are not read**, and the clear script reads only these two global files as well. The shipped
+the INI cache and the clear script run before any siteaccess is known, so **they read only these two global
+files and ignore siteaccess-specific values of `[ValkeyCacheSettings]`**. The block and view cache also honours
+the siteaccess INI. Set `Host`, `Port` and `Database` in the global override, or the two caches may talk to
+different servers. The shipped
 `DefaultTTL` is 3600 seconds.
 
 ```ini
@@ -348,7 +352,7 @@ never stored, and the generation lock it took is released so waiting requests
 render it themselves. A positive `cache_ttl` is used as the lifetime instead of
 the fixed 3600 seconds. Kernels already patched need the new patch applied;
 The Exponential 6.0.15 kernel line carries the same logic in
-`kernel/private/classes/views/content/view.php` since 6fc5e24e2f.
+`kernel/private/classes/views/content/view.php`.
 
 ## Upgrading to 1.0.2.13
 
@@ -362,8 +366,9 @@ The Exponential 6.0.15 kernel line carries the same logic in
 * The index entries of a node are pruned on every write, with a grace of 5 seconds past their expiry. An index
   lists every variant (per user, address and siteaccess) of the blocks of a node, so the index of a busy node
   holds as many members as it has live entries; a node with more than `PrefetchMaxKeys` entries is not prefetched.
-* The settings of the connection are read from the extension's file and the global override only (see
-  "Configuration"). Move values set in a siteaccess `valkeycache.ini.append.php` to the global override.
+* The INI cache and the clear script read the connection settings from the extension's file and the global
+  override only (see "Configuration"); the block and view cache also honours siteaccess INI. Move `Host`, `Port` and
+  `Database` set in a siteaccess `valkeycache.ini.append.php` to the global override, so both caches use one server.
 * `ReadTimeout` (2.0 seconds) now applies to every reply, `ConnectTimeout` (1.0 second) to the replica too.
 * `ext-redis` is a hard requirement in `composer.json`; `minimum-stability` is no longer set.
 

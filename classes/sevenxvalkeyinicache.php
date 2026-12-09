@@ -661,7 +661,8 @@ class sevenxValkeyINICache
      * Drops every compiled INI array of THIS installation by raising the generation: no node and no process reads an
      * array of an earlier generation again, and those arrays expire on their own (IniTTL). Also deletes the hash key of
      * this host that versions before 1.0.2.3 wrote. Called by eZCache when the INI caches are cleared (ezcache --clear-tag=ini,
-     * --clear-id=ini/global_ini, --clear-all). Hash keys of other hosts that old versions wrote are never read and
+     * --clear-id=ini/global_ini, --clear-all). Best effort: if the server does not accept the new generation, nothing
+     * is dropped and the arrays are kept until their TTL; the result then is false. Hash keys of other hosts that old versions wrote are never read and
      * not removed by a clear.
      *
      * @return bool
@@ -671,9 +672,15 @@ class sevenxValkeyINICache
         if ( !$this->isEnabled() )
             return false;
 
-        $this->bumpGeneration();
-        $this->redis->del( $this->iniHashKey() );
-        return true;
+        $raised = $this->bumpGeneration();
+        try
+        {
+            $this->redis->del( $this->iniHashKey() );
+        }
+        catch ( Exception $e )
+        {
+        }
+        return $raised;
     }
 
     private function __clone() {}

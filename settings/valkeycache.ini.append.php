@@ -3,8 +3,9 @@
 [ValkeyCacheSettings]
 # Redis/Valkey connection settings. Defaults assume a local Valkey or Redis server.
 # This file and the global override settings/override/valkeycache.ini.append.php are read, the override last.
-# Siteaccess-specific values of this block are NOT read: the INI cache and the clear script run before any
-# siteaccess is known. Put your own values in the global override.
+# The INI cache and the clear script read only these two files (they run before any siteaccess is known); the block
+# and view cache also honours siteaccess INI. Set Host, Port and Database in the global override, or the two
+# caches may talk to different servers.
 Host=127.0.0.1
 Port=6379
 Database=0
