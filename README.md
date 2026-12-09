@@ -227,6 +227,31 @@ $cache->purge( 'my-key' );
 $cache->flush();
 ```
 
+### Clear script
+
+`bin/php/ezvalkeycacheclear.php` clears the kernel's caches, flushes this
+extension's keys in Valkey and regenerates the extension autoloads. It works
+while the extension is disabled, for example after removing an extension.
+
+```bash
+php extension/sevenx_valkey_cache/bin/php/ezvalkeycacheclear.php --dry-run
+php extension/sevenx_valkey_cache/bin/php/ezvalkeycacheclear.php
+```
+
+* Only the keys of this installation are flushed: the view caches and
+  cache-blocks of every siteaccess in `AvailableSiteAccessList[]` and
+  `RelatedSiteAccessList[]`, and the compiled INI arrays. Other installations
+  that use the same server and `KeyPrefix` keep their entries. `--dry-run`
+  names every key pattern it would flush.
+* `--all-installations` flushes every key under `KeyPrefix`, also those of
+  every other installation on the server, as earlier versions did. The
+  script warns when it is given.
+* The autoload map leaves out only extensions that are active nowhere: an
+  extension in `ActiveExtensions[]` or in any siteaccess's
+  `ActiveAccessExtensions[]` stays in it. When a siteaccess's settings cannot
+  be read, nothing is left out.
+* `--skip-ezcache`, `--skip-valkey` and `--skip-autoload` skip a step.
+
 ### Static cache handler
 
 `sevenxValkeyCacheHandler` is registered as `ContentSettings.StaticCacheHandler`.

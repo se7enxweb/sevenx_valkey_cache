@@ -202,11 +202,36 @@ class sevenxValkeyINICache
     {
         if ( $database === null )
             $database = self::databaseOfSettings( self::installationRoot() );
-        if ( $sharedAcrossHosts )
-            return substr( hash( 'sha256', trim( self::installationRoot() ) . '|ini|' . $database ), 0, 16 );
         $host = isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : php_uname( 'n' );
+        return self::installationHashOf( self::installationRoot(), $host, $database, $sharedAcrossHosts );
+    }
 
-        return substr( hash( 'sha256', trim( self::installationRoot() ) . '|' . trim( $host ) . '|' . $database ), 0, 16 );
+    /**
+     * The InstallationHash=auto of the INI cache (pure): 16 hex digits of the SHA-256 of "<root>|ini|<database>" when
+     * shared across hosts, else of "<root>|<host>|<database>".
+     *
+     * @param string $root
+     * @param string $host
+     * @param string $database databaseOfSettings()
+     * @param bool $sharedAcrossHosts
+     * @return string
+     */
+    public static function installationHashOf( $root, $host, $database, $sharedAcrossHosts )
+    {
+        $middle = $sharedAcrossHosts ? 'ini' : trim( (string) $host );
+        return substr( hash( 'sha256', trim( (string) $root ) . '|' . $middle . '|' . $database ), 0, 16 );
+    }
+
+    /**
+     * The part of the generation key and the index set key that names the installation (pure): 16 hex digits of the
+     * SHA-256 of its root.
+     *
+     * @param string $root
+     * @return string
+     */
+    public static function rootKeyOf( $root )
+    {
+        return substr( hash( 'sha256', trim( (string) $root ) ), 0, 16 );
     }
 
     /**
@@ -236,7 +261,7 @@ class sevenxValkeyINICache
     /**
      * The installation's root folder (the same for every web host and the CLI).
      */
-    private static function installationRoot()
+    public static function installationRoot()
     {
         $root = @realpath( dirname( __DIR__, 3 ) );
         return $root === false ? dirname( __DIR__, 3 ) : $root;
@@ -249,7 +274,7 @@ class sevenxValkeyINICache
      */
     private function indexKey()
     {
-        return $this->basePrefix . 'inikeys:' . substr( hash( 'sha256', trim( self::installationRoot() ) ), 0, 16 );
+        return $this->basePrefix . 'inikeys:' . self::rootKeyOf( self::installationRoot() );
     }
 
     /**
@@ -400,7 +425,7 @@ class sevenxValkeyINICache
      */
     private function generationKey()
     {
-        return $this->basePrefix . 'inigen:' . substr( hash( 'sha256', trim( self::installationRoot() ) ), 0, 16 );
+        return $this->basePrefix . 'inigen:' . self::rootKeyOf( self::installationRoot() );
     }
 
     /** The key of one INI array in one generation */
