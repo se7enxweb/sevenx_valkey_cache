@@ -41,7 +41,7 @@ class sevenxValkeyCacheBlock
     /** The state `enabled` returns to at the start of every request: true once the connection was made. */
     private $configuredEnabled = false;
 
-    /** Identifier of the request served last (REQUEST_TIME_FLOAT), see forRequest() */
+    /** Identifier of the request served last (requestId(): process and REQUEST_TIME_FLOAT), see forRequest() */
     private $request = '';
 
     /** Whether the settings were read, so that forRequest() may connect again */
@@ -110,7 +110,13 @@ class sevenxValkeyCacheBlock
     private static $shutdownRegistered = false;
 
     /**
-     * Request-scoped in-memory cache to avoid repeated Redis round-trips.
+     * Request-scoped in-memory cache to avoid repeated Redis round-trips (LocalCache).
+     *
+     * 1.0.2.13: it belongs to one request only. A persistent worker (Velocity) serves many requests with the same
+     * object, or with a copy of the one its warm-up made, and an entry it kept answered every later request from
+     * memory: a purge in Valkey never reached it, so a page stayed as it was until the worker was restarted. The
+     * entries, and the nodes and subtrees prefetched, are now dropped when a new request starts (startRequest(), on
+     * the kernel's request/preinput event) and whenever the object sees a request it has not served (forRequest()).
      * @var array
      */
     private $localCache = array();
@@ -311,9 +317,49 @@ class sevenxValkeyCacheBlock
         return self::$instance;
     }
 
+    /**
+     * The request being served: the process and the time the request started ($_SERVER['REQUEST_TIME_FLOAT'], set
+     * for every request by PHP-FPM, Apache, the CLI and Velocity's workers). Two requests never share it, also not in
+     * two workers forked from one parent that copied its object.
+     *
+     * @return string
+     */
+    public static function requestId()
+    {
+        return getmypid() . ':' . ( isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (string) $_SERVER['REQUEST_TIME_FLOAT'] : '' );
+    }
+
     private static function currentRequest()
     {
-        return isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (string) $_SERVER['REQUEST_TIME_FLOAT'] : '';
+        return self::requestId();
+    }
+
+    /**
+     * Listener of the kernel's request/preinput event (settings/site.ini.append.php [Event]): a new request starts
+     * with no local entries. Does nothing when no object exists yet, so a request that never uses the cache never
+     * connects to Valkey because of it.
+     */
+    public static function startRequest()
+    {
+        if ( self::$instance !== null )
+        {
+            self::$instance->forRequest();
+            self::$instance->resetLocalCache();
+        }
+    }
+
+    /** Drops the entries kept in memory and the record of the nodes and subtrees prefetched. */
+    public function resetLocalCache()
+    {
+        $this->localCache = array();
+        $this->prefetchedNodes = array();
+        $this->prefetchedSubtrees = array();
+    }
+
+    /** The number of entries kept in memory (for tests and diagnostics). */
+    public function localCacheCount()
+    {
+        return count( $this->localCache );
     }
 
     /**
@@ -332,9 +378,7 @@ class sevenxValkeyCacheBlock
         if ( $this->request === $request )
             return;
         $this->request = $request;
-        $this->localCache = array();
-        $this->prefetchedNodes = array();
-        $this->prefetchedSubtrees = array();
+        $this->resetLocalCache();
         if ( $this->redis === null && $this->canConnect )
             $this->connect();
         $this->enabled = $this->configuredEnabled;
@@ -519,9 +563,12 @@ class sevenxValkeyCacheBlock
      */
     public function get( $cacheKeys, $lock = true, $tries = 0, $nodeExpiry = 0, $subTreeExpiry = 0 )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
+        $this->forRequest();
         $nodeExpiry = (int) $nodeExpiry;
         $subTreeExpiry = (int) $subTreeExpiry;
 
@@ -599,9 +646,12 @@ class sevenxValkeyCacheBlock
      */
     public function put( $cacheKeys, $content, $ttl = null, $subTreeExpiry = 0, $nodeExpiry = 0 )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
+        $this->forRequest();
         $key = $this->cacheKeysToKey( $cacheKeys );
 
         if ( $ttl === null || $ttl <= 0 )
@@ -707,6 +757,8 @@ class sevenxValkeyCacheBlock
      */
     public function purgeByKey( $key )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
@@ -728,10 +780,7 @@ class sevenxValkeyCacheBlock
         $this->redis->del( $key );
         $this->releaseLocks( $this->takeHeldLocksOf( array( $key ) ) );
 
-        if ( $this->useLocalCache )
-        {
-            unset( $this->localCache[$key] );
-        }
+        unset( $this->localCache[$key] );
     }
 
     /**
@@ -757,6 +806,9 @@ class sevenxValkeyCacheBlock
      */
     private function purgeIndexes( $kind, $id )
     {
+        // 1.0.2.13: and every entry this process keeps in memory, also those an index no longer lists and those of a
+        // prefetch, which is done again on the next read
+        $this->resetLocalCache();
         $done = false;
         if ( $this->enabled )
         {
@@ -837,12 +889,7 @@ class sevenxValkeyCacheBlock
         if ( !$this->enabled )
             return false;
 
-        if ( $this->useLocalCache )
-        {
-            $this->localCache = array();
-        }
-        $this->prefetchedNodes = array();
-        $this->prefetchedSubtrees = array();
+        $this->resetLocalCache();
 
         return $this->call( 'flush', function () {
             foreach ( $this->installationPrefixes() as $prefix )
@@ -873,9 +920,7 @@ class sevenxValkeyCacheBlock
         if ( !$this->enabled )
             return false;
 
-        $this->localCache = array();
-        $this->prefetchedNodes = array();
-        $this->prefetchedSubtrees = array();
+        $this->resetLocalCache();
         return $this->call( 'clear', function () {
             foreach ( $this->installationPrefixes() as $prefix )
                 self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inigen' ) );
@@ -1123,9 +1168,12 @@ class sevenxValkeyCacheBlock
      */
     public function prefetchByNode( $nodeID )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
+        $this->forRequest();
         $nodeID = (int) $nodeID;
         if ( !$nodeID )
             return false;
@@ -1154,7 +1202,9 @@ class sevenxValkeyCacheBlock
             $values = $reader->mGet( $keys );
             foreach ( $keys as $i => $key )
             {
-                $this->localCache[$key] = $values[$i];
+                // 1.0.2.13: a key that has expired is not kept as false: get() then reads it and takes the lock
+                if ( is_array( $values ) && isset( $values[$i] ) && $values[$i] !== false )
+                    $this->localCache[$key] = $values[$i];
             }
             return true;
         }, false );
@@ -1165,9 +1215,12 @@ class sevenxValkeyCacheBlock
      */
     public function prefetchBySubTree( $subtreeID )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
+        $this->forRequest();
         $subtreeID = (int) $subtreeID;
         if ( !$subtreeID )
             return false;

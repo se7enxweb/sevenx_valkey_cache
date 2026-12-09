@@ -217,6 +217,33 @@ node with one `MGET` only while the node has at most `PrefetchMaxKeys` entries
 (32). The index of a node lists every variant of its blocks (per user, address
 and siteaccess); an `MGET` of thousands of keys blocked Valkey to serve one.
 
+## The in-memory copy lives for one request (1.0.2.13)
+
+`LocalCache=enabled` keeps the entries a request has read in memory, so a page
+that shows the same block twice reads it from Valkey once. That copy belongs to
+the request that read it and to no other:
+
+* the kernel's `request/preinput` event empties it when a request starts
+  (`settings/site.ini.append.php` `[Event]`,
+  `sevenxValkeyCacheBlock::startRequest()`), and does nothing in a request that
+  has not used the cache yet;
+* the cache object also empties it by itself whenever it sees a request it has
+  not served (the process id and `$_SERVER['REQUEST_TIME_FLOAT']`), which covers
+  entry points that do not pass through `index.php` and the copy of the
+  warm-up's object a Velocity worker starts from;
+* `purgeByNode()`, `purgeBySubTree()`, `flush()` and `clearBlocks()` empty it
+  as well, including entries a node index no longer lists.
+
+Before 1.0.2.13 a persistent worker (Velocity, `ForkPerRequest=disabled`) kept
+the object, and its in-memory entries, from one request to the next. A purge
+removed an entry from Valkey, but a worker that held it in memory went on
+serving it until it was restarted. Under PHP-FPM, where every request starts a
+fresh object, nothing changes.
+
+A prefetch (`PrefetchMaxKeys`) no longer keeps a key that has expired as an
+empty entry: the read that follows goes to Valkey and takes the generation lock
+like any miss.
+
 ## Usage
 
 ### `{valkey-block}` template function

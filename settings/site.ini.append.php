@@ -4,6 +4,12 @@
 # Load template function / operator autoloads from this extension.
 ExtensionAutoloadPath[]=sevenx_valkey_cache
 
+[Event]
+# 1.0.2.13: every request starts with an empty LocalCache (valkeycache.ini). A persistent worker (Velocity) keeps
+# the cache object from one request to the next, and an entry it held in memory was served after a purge had
+# removed it from Valkey. The cache also starts again by itself when it sees a new request; this makes it explicit.
+Listeners[]=request/preinput@sevenxValkeyCacheBlock::startRequest
+
 [Cache]
 # Tells the kernel's eZCache to call sevenxValkeyCacheClearListener for every cache it clears (ezcache, Setup >
 # Cache, exp:velocity deploy) and for the nodes of every content change, so the view caches and
