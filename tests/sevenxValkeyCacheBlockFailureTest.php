@@ -100,17 +100,17 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
     public function testAPipelineThatFailsMidExecDropsTheWrite()
     {
         $block = $this->block();
-        // the first queued command of the pipeline throws while exec() runs the queue
-        $this->redis->failOnCommand( 'hmset' );
+        // a later queued command of the pipeline throws while exec() runs the queue
+        $this->redis->failOnCommand( 'setex' );
 
         $this->assertFalse( $block->put( 'k', 'content', null, 7, 8 ) );
 
-        $this->assertFalse( $block->isEnabled() );
         $this->assertCount( 1, $this->errors );
-        $this->assertFalse( $this->redis->get( $block->cacheKeysToKey( 'k' ) ) === 'content' );
+        $this->assertSwitchedOff( $block );
+        $this->assertNotSame( 'content', $this->redis->get( $block->cacheKeysToKey( 'k' ) ) );
     }
 
-    public function testAnExecThatReportsFalseDropsTheWriteAndKeepsNoLocalCopy()
+    public function testAnExecThatReportsFalseSwitchesOffAndKeepsNoLocalCopy()
     {
         $failing = new class extends InMemoryRedis {
             public function multi( $mode = self::MULTI )
@@ -124,7 +124,47 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
         $block = sevenxValkeyCacheBlock::forTests( $failing, array( 'logger' => function ( $m ) { $this->errors[] = $m; } ) );
 
         $this->assertFalse( $block->put( 'k', 'content' ) );
+
+        $this->assertFalse( $block->isEnabled() );
+        $this->assertCount( 1, $this->errors );
+        $this->assertStringContainsString( "'put'", $this->errors[0] );
+        $this->assertStringNotContainsString( 'content', $this->errors[0] );
         $this->assertFalse( $block->get( 'k', false ), 'the dropped write is not served from the local cache' );
+    }
+
+    public function testAnExecResultWithAFailedSetExSwitchesOff()
+    {
+        $failing = new class extends InMemoryRedis {
+            public function multi( $mode = self::MULTI )
+            {
+                return new class {
+                    public function __call( $n, $a ) { return $this; }
+                    public function exec() { return array( true, false, 1 ); }
+                };
+            }
+        };
+        $block = sevenxValkeyCacheBlock::forTests( $failing, array( 'logger' => function ( $m ) { $this->errors[] = $m; } ) );
+
+        $this->assertFalse( $block->put( 'k', 'content' ) );
+        $this->assertFalse( $block->isEnabled() );
+        $this->assertCount( 1, $this->errors );
+    }
+
+    public function testAnExecResultThatIsTooShortSwitchesOff()
+    {
+        $failing = new class extends InMemoryRedis {
+            public function multi( $mode = self::MULTI )
+            {
+                return new class {
+                    public function __call( $n, $a ) { return $this; }
+                    public function exec() { return array(); }
+                };
+            }
+        };
+        $block = sevenxValkeyCacheBlock::forTests( $failing, array( 'logger' => function ( $m ) { $this->errors[] = $m; } ) );
+
+        $this->assertFalse( $block->put( 'k', 'content' ) );
+        $this->assertFalse( $block->isEnabled() );
     }
 
     public function testAFailingPrefetchMissesAndSwitchesOff()

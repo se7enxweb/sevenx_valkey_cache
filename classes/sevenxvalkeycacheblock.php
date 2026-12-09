@@ -393,11 +393,14 @@ class sevenxValkeyCacheBlock
 
             $pipe->setEx( $key, $ttl, $content );
             $pipe->del( $lockKey );
-            return $pipe->exec();
+            $results = $pipe->exec();
+            // exec() returns false, or a list whose entry for SETEX (the second to last) is false, when the write failed
+            if ( !is_array( $results ) || count( $results ) < 2 || $results[count( $results ) - 2] === false )
+                throw new RedisException( 'The pipeline did not complete' );
+            return true;
         }, false );
 
-        // exec() returns false, or a list whose entry for SETEX (the second to last) is false, when the write failed
-        if ( !is_array( $result ) || $result[count( $result ) - 2] === false )
+        if ( !$result )
             return false;
 
         if ( $this->useLocalCache )
