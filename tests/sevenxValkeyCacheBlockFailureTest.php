@@ -217,6 +217,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
     public function testPurgeByNodeNamesTheNodeWhenTheServerFails()
     {
         $block = $this->block();
+        $block->put( 'a', 'x', null, 0, 42 );
         $this->redis->failOnCommand( 'zrangebyscore' );
 
         $this->assertFalse( $block->purgeByNode( 42 ) );
@@ -229,6 +230,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
     public function testPurgeBySubTreeNamesTheSubtreeWhenTheServerFails()
     {
         $block = $this->block();
+        $block->put( 'a', 'x', null, 17, 0 );
         $this->redis->failOnCommand( 'zrangebyscore' );
 
         $this->assertFalse( $block->purgeBySubTree( 17 ) );
@@ -268,7 +270,7 @@ class sevenxValkeyCacheBlockFailureTest extends PHPUnit\Framework\TestCase
         $block->put( 'a', 'x', null, 0, 5 );
         $block->put( 'b', 'y', null, 0, 5 );
         $this->redis->resetCalls();
-        $this->redis->failOnCall( 3 ); // zrangebyscore, then the first del of the first entry succeed; the second throws
+        $this->redis->failOnCall( 3 ); // rename and zrangebyscore succeed; the pipeline's multi is the third call and throws
 
         $this->assertFalse( $block->purgeByNode( 5 ) );
 

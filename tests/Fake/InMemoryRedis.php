@@ -45,6 +45,9 @@ class InMemoryRedis
      * @param callable|null $clock returns the current time in seconds (float); null: the internal clock, moved by
      *                             advance() and setNow(), which never reads the real time
      */
+    private $softFail = array();
+    private $lastError = null;
+
     public function __construct( $clock = null )
     {
         $this->clock = $clock;
@@ -112,6 +115,31 @@ class InMemoryRedis
     }
 
     /** The next $times commands called $name (case-insensitive, e.g. 'get', 'exec', 'sadd') throw. */
+    /** The command answers with an error reply, as phpredis reports it: false, the message from getLastError(). */
+    public function softFailOnCommand( $name, $message )
+    {
+        $this->softFail[strtolower( $name )] = $message;
+    }
+
+    public function getLastError()
+    {
+        return $this->lastError;
+    }
+
+    public function clearLastError()
+    {
+        $this->lastError = null;
+        return true;
+    }
+
+    private function softFailed( $name )
+    {
+        if ( !isset( $this->softFail[$name] ) )
+            return false;
+        $this->lastError = $this->softFail[$name];
+        return true;
+    }
+
     public function failOnCommand( $name, $times = PHP_INT_MAX, $exception = null )
     {
         $this->failOnCommand[strtolower( $name )] = array( $times, $exception );
@@ -279,6 +307,8 @@ class InMemoryRedis
     public function unlink( $keys )
     {
         $this->enter( 'unlink', func_get_args() );
+        if ( $this->softFailed( 'unlink' ) )
+            return false;
         return $this->remove( func_get_args() );
     }
 
@@ -467,6 +497,8 @@ class InMemoryRedis
     public function rename( $from, $to )
     {
         $this->enter( 'rename', func_get_args() );
+        if ( $this->softFailed( 'rename' ) )
+            return false;
         if ( !$this->live( $from ) )
             throw new RedisException( 'ERR no such key' );
         $this->data[$to] = $this->data[$from];

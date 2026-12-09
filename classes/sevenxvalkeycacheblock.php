@@ -83,6 +83,9 @@ class sevenxValkeyCacheBlock
      */
     const INDEX_PRUNE_GRACE = 5;
 
+    /** Index members whose entries and locks one UNLINK call removes when an index is purged. */
+    const PURGE_BATCH = 500;
+
     /**
      * Request-scoped in-memory cache to avoid repeated Redis round-trips.
      * @var array
@@ -619,20 +622,62 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * Purges every entry an index lists, then the index. Every member, also those the score calls expired: this host's
-     * clock may run ahead of the server's, and deleting an expired key costs nothing. Unguarded: call() wraps it.
+     * Purges every entry an index lists, then the index. The index is taken first with RENAME, so an entry that a
+     * concurrent request indexes while this runs lands in a fresh index and is purged by the next purge, instead of
+     * being deleted unseen with the old one. Every member goes, also those the score calls expired: this host's clock
+     * may run ahead of the server's, and deleting an expired key costs nothing. The keys are removed with UNLINK, a
+     * batch of members per call, in one pipeline. A purge that fails after the take leaves the members only in the taken
+     * key, which expires with the entries; a later purge does not see them (known limit, README). Unguarded: call() wraps it.
      */
     private function purgeIndex( $indexKey )
     {
-        $keys = $this->redis->zRangeByScore( $indexKey, '-inf', '+inf' );
-        if ( is_array( $keys ) )
+        $taken = $indexKey . ':purge:' . bin2hex( random_bytes( 8 ) );
+        // phpredis reports an error reply as false with the text in getLastError(), and only a lost connection as an
+        // exception; RENAME of a missing key is an error reply too: no index, nothing to purge. Any other reply is a failure.
+        try
         {
-            foreach ( $keys as $key )
-            {
-                $this->deleteEntry( $key );
-            }
+            $renamed = $this->redis->rename( $indexKey, $taken );
         }
-        $this->redis->del( $indexKey );
+        catch ( \Throwable $e )
+        {
+            if ( stripos( $e->getMessage(), 'no such key' ) !== false )
+                return;
+            throw $e;
+        }
+        if ( !$renamed )
+        {
+            $error = (string) $this->redis->getLastError();
+            $this->redis->clearLastError();
+            if ( stripos( $error, 'no such key' ) !== false )
+                return;
+            throw new RedisException( 'The index could not be taken: ' . $error );
+        }
+
+        $members = $this->redis->zRangeByScore( $taken, '-inf', '+inf' );
+        if ( !is_array( $members ) )
+            $members = array();
+
+        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        $commands = 0;
+        foreach ( array_chunk( $members, self::PURGE_BATCH ) as $batch )
+        {
+            $keys = array();
+            foreach ( $batch as $key )
+            {
+                $keys[] = $key;
+                $keys[] = $this->lockKey( $key );
+                if ( $this->useLocalCache )
+                    unset( $this->localCache[$key] );
+            }
+            $pipe->unlink( $keys );
+            $commands++;
+        }
+        $pipe->unlink( $taken );
+        $commands++;
+
+        $results = $pipe->exec();
+        if ( !is_array( $results ) || count( $results ) !== $commands || in_array( false, $results, true ) )
+            throw new RedisException( 'The pipeline did not complete' );
     }
 
     /**
