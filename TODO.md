@@ -24,6 +24,9 @@ for the same key within one page render.
 
 Configuration: `valkeycache.ini` — `LocalCache=enabled` (default).
 
+Since 1.0.2.13 the copy is emptied at the start of every request (`request/preinput`, and whenever the object sees a
+new request) and by every node or subtree purge, so a persistent Velocity worker never serves an entry across requests.
+
 ## [x] 8. Persist the Redis connection
 `sevenxValkeyCacheBlock` now supports persistent Redis/Valkey connections via
 `Redis::pconnect()`. This removes per-request TCP connect latency when enabled.

@@ -40,6 +40,8 @@ Persistent=disabled
 # Keep a request-scoped in-memory copy of retrieved cache entries. This avoids
 # repeated Redis round-trips when the same key is requested more than once per
 # page. Set to disabled only when debugging cache consistency.
+# 1.0.2.13: the copy lives for one request only, also in a persistent worker (Velocity): it is emptied when a
+# request starts and by every purge, so a purge in Valkey takes effect on the next request without a restart.
 LocalCache=enabled
 # 1.0.2.4: a block with node or subtree expiry prefetches the other entries of that node with one MGET only when
 # the node has at most this many (an index lists every variant: per user, address and siteaccess). 0 never prefetches.
