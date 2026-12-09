@@ -178,6 +178,35 @@ class sevenxValkeyCacheBlock
         return $this->reader;
     }
 
+    /**
+     * Builds an enabled instance around an existing connection object, without reading any INI file and without
+     * touching the singleton. For tests, which run without the Exponential kernel and hand in a fake connection.
+     *
+     * @param object $redis the connection (primary and reader)
+     * @param array $settings optional: 'prefix' (ending in ':'), 'ttl', 'lockTtl', 'localCache' (bool),
+     *                        'prefetchMaxKeys', 'maxRetries', 'retryDelay' (microseconds), 'prefixes' (what
+     *                        installationPrefixes() returns; default: the own prefix only)
+     * @return sevenxValkeyCacheBlock
+     */
+    public static function forTests( $redis, array $settings = array() )
+    {
+        $block = ( new ReflectionClass( __CLASS__ ) )->newInstanceWithoutConstructor();
+        $block->redis = $redis;
+        $block->enabled = true;
+        $block->prefix = isset( $settings['prefix'] ) ? $settings['prefix'] : 'test:';
+        $block->defaultTtl = isset( $settings['ttl'] ) ? (int) $settings['ttl'] : 3600;
+        $block->lockTtl = isset( $settings['lockTtl'] ) ? (int) $settings['lockTtl'] : 30;
+        $block->useLocalCache = isset( $settings['localCache'] ) ? (bool) $settings['localCache'] : true;
+        if ( isset( $settings['prefetchMaxKeys'] ) )
+            $block->prefetchMaxKeys = (int) $settings['prefetchMaxKeys'];
+        if ( isset( $settings['maxRetries'] ) )
+            $block->maxRetries = (int) $settings['maxRetries'];
+        if ( isset( $settings['retryDelay'] ) )
+            $block->retryDelay = (int) $settings['retryDelay'];
+        $block->installationPrefixes = isset( $settings['prefixes'] ) ? $settings['prefixes'] : array( $block->prefix );
+        return $block;
+    }
+
     public static function instance()
     {
         if ( !isset( self::$instance ) )
@@ -291,7 +320,8 @@ class sevenxValkeyCacheBlock
         $subTreeExpiry = (int) $subTreeExpiry;
         $nodeExpiry = (int) $nodeExpiry;
 
-        $pipe = $this->redis->multi( Redis::PIPELINE );
+        // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
+        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
 
         if ( $subTreeExpiry || $nodeExpiry )
         {
