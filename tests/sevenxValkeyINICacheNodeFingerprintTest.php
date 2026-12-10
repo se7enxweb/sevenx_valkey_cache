@@ -50,6 +50,31 @@ class sevenxValkeyINICacheNodeFingerprintTest extends PHPUnit\Framework\TestCase
         $this->assertSame( $before['site'], $after['site'] );
     }
 
+    public function testTheDatabaseOfTheGlobalOverrideIsReadWithoutEZINI()
+    {
+        $root = $this->install( array( 'settings/override/site.ini.append.php' => "<?php /* #?ini charset=\"utf-8\"?\n"
+            . "[SiteSettings]\nSiteName=Test\n# Server=commented\n[DatabaseSettings]\nServer=db-prod\nPort=3306\nDatabase=exp\n"
+            . "[Other]\nServer=not-this\n*/ ?>\n" ) );
+        $this->assertSame( 'db-prod|3306|exp', sevenxValkeyINICache::databaseOfSettings( $root ) );
+        $this->assertSame( '||', sevenxValkeyINICache::databaseOfSettings( $root . '/missing' ), 'no override: empty fields' );
+    }
+
+    public function testTheINIHashTakesTheDatabaseAndStaysOneForEveryHostWhenShared()
+    {
+        $m = new ReflectionMethod( 'sevenxValkeyINICache', 'computeInstallationHash' );
+        if ( PHP_VERSION_ID < 80100 ) $m->setAccessible( true );
+        $c = ( new ReflectionClass( 'sevenxValkeyINICache' ) )->newInstanceWithoutConstructor();
+        $_SERVER['HTTP_HOST'] = 'www.example.com';
+        $production = $m->invoke( $c, true, 'db-prod|3306|exp' );
+        $perHost = $m->invoke( $c, false, 'db-prod|3306|exp' );
+        $this->assertNotSame( $production, $m->invoke( $c, true, 'db-staging|3306|exp' ), 'staging and production on one Valkey: apart' );
+        $this->assertNotSame( $perHost, $m->invoke( $c, false, 'db-staging|3306|exp' ) );
+        $_SERVER['HTTP_HOST'] = 'admin.example.com';
+        $this->assertSame( $production, $m->invoke( $c, true, 'db-prod|3306|exp' ), 'shared across hosts as before' );
+        $this->assertNotSame( $perHost, $m->invoke( $c, false, 'db-prod|3306|exp' ), 'per host as before' );
+        unset( $_SERVER['HTTP_HOST'] );
+    }
+
     /** A made-up installation: site.ini, design.ini and katalyst.ini, plus $files (relative path => content). */
     private function install( array $files )
     {

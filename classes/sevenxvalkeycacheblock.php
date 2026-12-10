@@ -38,12 +38,26 @@ class sevenxValkeyCacheBlock
      */
     private $enabled = false;
 
+    /** The state `enabled` returns to at the start of every request: true once the connection was made. */
+    private $configuredEnabled = false;
+
+    /** Identifier of the request served last (requestId(): process and REQUEST_TIME_FLOAT), see forRequest() */
+    private $request = '';
+
+    /** Whether the settings were read, so that forRequest() may connect again */
+    private $canConnect = false;
+
+    /** @var callable|null replaces openConnection(); only forTests() sets it */
+    private $connector = null;
+
     private $host;
     private $port;
     private $db;
     private $prefix;
     /** @var string[]|null the key prefixes of every siteaccess (installationPrefixes()), null until asked for */
     private $installationPrefixes = null;
+    /** the serializer marker of this process's prefix (serializerMarker()): 'i' or 'p' */
+    private $serializerMarker = 'p';
     private $defaultTtl;
     private $lockTtl;
     private $persistent;
@@ -54,6 +68,46 @@ class sevenxValkeyCacheBlock
     private $readHost = '';
     private $readPort = 6379;
     private $reader = null;
+    /** @var callable|null receives the error messages instead of eZDebug (tests) */
+    private $logger = null;
+    /** @var callable|null returns the current time in seconds (tests); null: microtime() */
+    private $clock = null;
+    /** Whether EXPIRE ... GT can be sent (server 7.0 or later, phpredis 6.0 or later); null until asked, once per request */
+    private $expireGt = null;
+    /** @var string|false|null the phpredis version (tests); null: phpversion( 'redis' ) */
+    private $phpredisVersion = null;
+
+    /**
+     * Raises the TTL of KEYS[1] to ARGV[1] seconds unless it already lives longer: EXPIRE ... GT where that cannot be
+     * sent. Compares milliseconds: TTL rounds to whole seconds and could leave the index short of its newest entry. A key
+     * without a TTL (-1, a freshly created index) gets one.
+     */
+    const SCRIPT_EXPIRE_GT = "local t = redis.call('pttl', KEYS[1]) if t < tonumber(ARGV[1]) * 1000 then return redis.call('expire', KEYS[1], ARGV[1]) end return 0";
+
+    /**
+     * Seconds an index member is kept past the expiry of its entry. The score comes from this host's clock, the entry
+     * expires by the cache server's: the grace keeps a member listed while a server clock a few seconds behind still
+     * holds the entry. Must stay well below the interval between two writes for a node to keep its index small.
+     */
+    const INDEX_PRUNE_GRACE = 5;
+
+    /** Index members whose entries one UNLINK call removes when an index is purged. */
+    const PURGE_BATCH = 500;
+
+    /** Deletes the lock KEYS[1] only while it still holds the token ARGV[1]: a lock is released by its holder alone. */
+    const SCRIPT_COMPARE_AND_DELETE = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0";
+
+    /**
+     * The generation locks this request took and has not released yet: lock key => token as stored (serialized).
+     * @var array
+     */
+    private $heldLocks = array();
+
+    /** True for the instance of instance(): it releases its held locks at shutdown. Never for forTests(). */
+    private $releaseAtShutdown = false;
+
+    /** Whether the shutdown release is registered in this process. */
+    private static $shutdownRegistered = false;
 
     /**
      * Request-scoped in-memory cache to avoid repeated Redis round-trips (LocalCache).
@@ -66,9 +120,6 @@ class sevenxValkeyCacheBlock
      * @var array
      */
     private $localCache = array();
-
-    /** @var string|null the request the local cache belongs to (requestId()), null before the first */
-    private $request = null;
 
     /**
      * Node/subtree ids that have already been prefetched this request.
@@ -89,6 +140,10 @@ class sevenxValkeyCacheBlock
      * @var int
      */
     private $retryDelay = 100000;
+    /** seconds to wait for a connection to be made */
+    private $connectTimeout = 1.0;
+    /** seconds to wait for a reply once connected */
+    private $readTimeout = 2.0;
 
     private function __construct()
     {
@@ -104,7 +159,7 @@ class sevenxValkeyCacheBlock
         $this->port = $this->iniInt( $ini, 'ValkeyCacheSettings', 'Port', 6379 );
         $this->db   = $this->iniInt( $ini, 'ValkeyCacheSettings', 'Database', 0 );
 
-        $this->prefix = $this->prefixOfSettings( $ini, eZINI::instance( 'site.ini' ), eZSys::hostname() . '|' . eZSys::rootDir() );
+        $this->prefix = $this->prefixOfSettings( $ini, eZINI::instance( 'site.ini' ), false );
 
         $this->defaultTtl = $this->iniInt( $ini, 'ValkeyCacheSettings', 'DefaultTTL', 3600 );
         $this->lockTtl = $this->iniInt( $ini, 'ValkeyCacheSettings', 'LockTTL', 30 );
@@ -116,43 +171,68 @@ class sevenxValkeyCacheBlock
         $this->prefetchMaxKeys = max( 0, $this->iniInt( $ini, 'ValkeyCacheSettings', 'PrefetchMaxKeys', 32 ) );
         $this->readHost = trim( $this->iniString( $ini, 'ValkeyCacheSettings', 'ReadHost', '' ) );
         $this->readPort = $this->iniInt( $ini, 'ValkeyCacheSettings', 'ReadPort', 6379 );
+        $this->connectTimeout = self::timeoutSetting( $this->iniString( $ini, 'ValkeyCacheSettings', 'ConnectTimeout', '' ), 1.0 );
+        $this->readTimeout = self::timeoutSetting( $this->iniString( $ini, 'ValkeyCacheSettings', 'ReadTimeout', '' ), 2.0 );
 
         if ( $this->defaultTtl <= 0 )
             $this->defaultTtl = 3600;
         if ( $this->lockTtl <= 0 )
             $this->lockTtl = 30;
 
-        $this->redis = new Redis();
+        $this->canConnect = true;
+        $this->connect();
+        $this->request = self::currentRequest();
+    }
+
+    /**
+     * Connects to the server and switches the cache on, or logs the failure and leaves it off. Called by the
+     * constructor and, while there is no connection, by forRequest(): a worker that outlives requests would otherwise
+     * stay without a cache for its lifetime after one failed connect.
+     */
+    private function connect()
+    {
         try
         {
-            if ( $this->persistent )
-            {
-                $this->redis->pconnect( $this->host, $this->port );
-            }
-            else
-            {
-                $this->redis->connect( $this->host, $this->port );
-            }
-            $this->redis->select( $this->db );
-
-            $serializer = Redis::SERIALIZER_NONE;
-            if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
-            {
-                $serializer = Redis::SERIALIZER_IGBINARY;
-            }
-            elseif ( defined( 'Redis::SERIALIZER_PHP' ) )
-            {
-                $serializer = Redis::SERIALIZER_PHP;
-            }
-            $this->redis->setOption( Redis::OPT_SERIALIZER, $serializer );
+            $this->redis = $this->connector !== null ? call_user_func( $this->connector ) : $this->openConnection();
             $this->enabled = true;
+            $this->configuredEnabled = true;
+            $this->releaseAtShutdown = $this->connector === null;
         }
         catch ( Exception $e )
         {
-            eZDebug::writeError( 'Could not connect to Redis/Valkey at ' . $this->host . ':' . $this->port . ': ' . $e->getMessage(), __METHOD__ );
+            $this->logError( 'Could not connect to Redis/Valkey at ' . $this->host . ':' . $this->port . ': ' . $e->getMessage() );
             $this->redis = null;
             $this->enabled = false;
         }
+    }
+
+    /**
+     * Opens the primary connection, selects the database and sets the serializer. The key prefix gets the serializer
+     * marker only once everything succeeded, so a failed attempt can be repeated.
+     *
+     * @return Redis
+     * @throws Exception when the server cannot be reached or refuses a command
+     */
+    private function openConnection()
+    {
+        $redis = new Redis();
+        self::connectTo( $redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
+        $redis->select( $this->db );
+
+        $serializer = Redis::SERIALIZER_NONE;
+        if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
+        {
+            $serializer = Redis::SERIALIZER_IGBINARY;
+        }
+        elseif ( defined( 'Redis::SERIALIZER_PHP' ) )
+        {
+            $serializer = Redis::SERIALIZER_PHP;
+        }
+        $redis->setOption( Redis::OPT_SERIALIZER, $serializer );
+        // entries are kept apart by serializer: a process with the other one cannot read them
+        $this->serializerMarker = self::serializerMarker( $serializer );
+        $this->prefix .= $this->serializerMarker . ':';
+        return $redis;
     }
 
     /**
@@ -172,10 +252,7 @@ class sevenxValkeyCacheBlock
         try
         {
             $r = new Redis();
-            if ( $this->persistent )
-                $r->pconnect( $this->readHost, $this->readPort, 0.5 );
-            else
-                $r->connect( $this->readHost, $this->readPort, 0.5 );
+            self::connectTo( $r, $this->readHost, $this->readPort, $this->persistent, $this->connectTimeout, $this->readTimeout );
             $r->select( $this->db );
             $r->setOption( Redis::OPT_SERIALIZER, $this->redis->getOption( Redis::OPT_SERIALIZER ) );
             $this->reader = $r;
@@ -187,24 +264,74 @@ class sevenxValkeyCacheBlock
         return $this->reader;
     }
 
+    /**
+     * Builds an enabled instance around an existing connection object, without reading any INI file and without
+     * touching the singleton. For tests, which run without the Exponential kernel and hand in a fake connection.
+     *
+     * @param object|null $redis the connection (primary and reader); null starts without one, as after a failed
+     *                           connect, and then 'connector' is needed to connect later
+     * @param array $settings optional: 'prefix' (ending in ':'), 'ttl', 'lockTtl', 'localCache' (bool),
+     *                        'prefetchMaxKeys', 'maxRetries', 'retryDelay' (microseconds), 'prefixes' (what
+     *                        installationPrefixes() returns; default: the own prefix only), 'logger' (callable
+     *                        taking the message of each logged error; default: eZDebug), 'clock' (callable returning
+     *                        the current time in seconds; default: microtime()), 'phpredisVersion' (default: that
+     *                        of the loaded redis extension, or '6.0.0' without one: the stand-in has no such limit),
+     *                        'connector' (callable returning a connection or throwing; used by forRequest() to
+     *                        connect while there is none)
+     * @return sevenxValkeyCacheBlock
+     */
+    public static function forTests( $redis, array $settings = array() )
+    {
+        $block = ( new ReflectionClass( __CLASS__ ) )->newInstanceWithoutConstructor();
+        $block->redis = $redis;
+        $block->enabled = $redis !== null;
+        $block->configuredEnabled = $redis !== null;
+        $block->connector = isset( $settings['connector'] ) ? $settings['connector'] : null;
+        $block->canConnect = $block->connector !== null;
+        $block->request = self::currentRequest();
+        $block->prefix = isset( $settings['prefix'] ) ? $settings['prefix'] : 'test:';
+        $block->defaultTtl = isset( $settings['ttl'] ) ? (int) $settings['ttl'] : 3600;
+        $block->lockTtl = isset( $settings['lockTtl'] ) ? (int) $settings['lockTtl'] : 30;
+        $block->useLocalCache = isset( $settings['localCache'] ) ? (bool) $settings['localCache'] : true;
+        if ( isset( $settings['prefetchMaxKeys'] ) )
+            $block->prefetchMaxKeys = (int) $settings['prefetchMaxKeys'];
+        if ( isset( $settings['maxRetries'] ) )
+            $block->maxRetries = (int) $settings['maxRetries'];
+        if ( isset( $settings['retryDelay'] ) )
+            $block->retryDelay = (int) $settings['retryDelay'];
+        $block->logger = isset( $settings['logger'] ) ? $settings['logger'] : null;
+        $block->clock = isset( $settings['clock'] ) ? $settings['clock'] : null;
+        $block->phpredisVersion = array_key_exists( 'phpredisVersion', $settings ) ? $settings['phpredisVersion']
+                                : ( phpversion( 'redis' ) ?: '6.0.0' );
+        $block->installationPrefixes = isset( $settings['prefixes'] ) ? $settings['prefixes'] : array( $block->prefix );
+        return $block;
+    }
+
     public static function instance()
     {
         if ( !isset( self::$instance ) )
         {
             self::$instance = new self();
         }
+        self::$instance->forRequest();
         return self::$instance;
     }
 
     /**
      * The request being served: the process and the time the request started ($_SERVER['REQUEST_TIME_FLOAT'], set
-     * for every request by PHP-FPM, Apache, the CLI and Velocity's workers). Two requests never share it.
+     * for every request by PHP-FPM, Apache, the CLI and Velocity's workers). Two requests never share it, also not in
+     * two workers forked from one parent that copied its object.
      *
      * @return string
      */
     public static function requestId()
     {
         return getmypid() . ':' . ( isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (string) $_SERVER['REQUEST_TIME_FLOAT'] : '' );
+    }
+
+    private static function currentRequest()
+    {
+        return self::requestId();
     }
 
     /**
@@ -216,8 +343,8 @@ class sevenxValkeyCacheBlock
     {
         if ( self::$instance !== null )
         {
+            self::$instance->forRequest();
             self::$instance->resetLocalCache();
-            self::$instance->request = self::requestId();
         }
     }
 
@@ -236,23 +363,191 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * Starts the local cache again when this object serves a request it has not served before. Covers what does not
-     * pass through the kernel's request/preinput event: the copy of the warm-up's object a Velocity worker starts
-     * each request from, and entry points other than index.php.
+     * Starts the per-request state again when a new request is served. A worker that outlives requests (FrankenPHP,
+     * RoadRunner, Swoole) keeps this object, so what was read in an earlier request must not be served in a later
+     * one: another process may have changed the entry in between. Drops the in-memory copy and the prefetch state
+     * and puts the enabled flag back to its configured value, so a server failure in one request does not switch the
+     * cache off for the worker for good. Locks the last request still held (it ended without writing, and a worker
+     * may never run the shutdown release) are released, best effort through the guarded call path, once the enabled
+     * flag is back: a server that failed in the last request may answer again. If it does not, they are dropped and
+     * expire with their TTL. Does nothing while the request identifier is unchanged.
      */
-    private function forRequest()
+    public function forRequest()
     {
-        $request = self::requestId();
-        if ( $this->request !== $request )
+        $request = self::currentRequest();
+        if ( $this->request === $request )
+            return;
+        $this->request = $request;
+        $this->resetLocalCache();
+        if ( $this->redis === null && $this->canConnect )
+            $this->connect();
+        $this->enabled = $this->configuredEnabled;
+        $this->expireGt = null;
+        $this->releaseHeldLocks();
+    }
+
+    /**
+     * Releases every generation lock this request still holds, each only while it still holds this request's token,
+     * in one round-trip. Called at shutdown, so a request that ends without writing (generation failed, exit after a
+     * redirect, a fatal error) does not keep others waiting for the lock. Never throws; with the cache switched off it
+     * makes no server call and only forgets the locks, which then expire with their TTL.
+     *
+     * @return bool true when nothing was held or everything was released
+     */
+    public function releaseHeldLocks()
+    {
+        $locks = $this->heldLocks;
+        $this->heldLocks = array();
+        if ( empty( $locks ) )
+            return true;
+        return (bool) $this->call( 'unlock', function () use ( $locks ) {
+            $this->releaseLocks( $locks );
+            return true;
+        }, false );
+    }
+
+    /**
+     * Deletes the given locks (lock key => token) with the compare-and-delete script, in one pipeline: a lock that
+     * expired and was taken by another request in the meantime stays. Unguarded: call() wraps it.
+     *
+     * @param array $locks lock key => token
+     */
+    private function releaseLocks( array $locks )
+    {
+        if ( empty( $locks ) )
+            return;
+        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        foreach ( $locks as $lockKey => $token )
+            $pipe->eval( self::SCRIPT_COMPARE_AND_DELETE, array( $lockKey, $token ), 1 );
+        $results = $pipe->exec();
+        // a script error comes back as false in its slot (the text in getLastError()); 0 means "not ours any more"
+        if ( !is_array( $results ) || count( $results ) !== count( $locks ) || in_array( false, $results, true ) )
         {
-            $this->request = $request;
-            $this->resetLocalCache();
+            $error = (string) $this->redis->getLastError();
+            $this->redis->clearLastError();
+            throw new RedisException( 'The lock could not be released: ' . $error );
         }
+    }
+
+    /** The held locks among the given entry keys (lock key => token), forgotten as held. */
+    private function takeHeldLocksOf( array $keys )
+    {
+        $locks = array();
+        foreach ( $keys as $key )
+        {
+            $lockKey = $this->lockKey( $key );
+            if ( isset( $this->heldLocks[$lockKey] ) )
+            {
+                $locks[$lockKey] = $this->heldLocks[$lockKey];
+                unset( $this->heldLocks[$lockKey] );
+            }
+        }
+        return $locks;
+    }
+
+    /** Registers releaseHeldLocks() of this instance as a shutdown function, once per process. */
+    private function registerShutdownRelease()
+    {
+        if ( !$this->releaseAtShutdown || self::$shutdownRegistered )
+            return;
+        self::$shutdownRegistered = true;
+        register_shutdown_function( array( $this, 'releaseHeldLocks' ) );
+    }
+
+    /** The current time in seconds, as a float. */
+    private function now()
+    {
+        return $this->clock !== null ? (float) call_user_func( $this->clock ) : microtime( true );
+    }
+
+    /**
+     * Whether EXPIRE ... GT can be sent: the redis_version of INFO server (Valkey reports a compatible one) and the
+     * phpredis version, asked once per request. Anything unknown means no, and the Lua fallback, which works
+     * everywhere, is used. A failing INFO does not switch the cache off: a server may have the command disabled, and a
+     * connection that is really gone fails on the next command anyway.
+     *
+     * @return bool
+     */
+    private function supportsExpireGt()
+    {
+        if ( $this->expireGt === null )
+        {
+            $version = '';
+            try
+            {
+                $info = $this->redis->info( 'server' );
+                if ( is_array( $info ) && isset( $info['redis_version'] ) )
+                    $version = (string) $info['redis_version'];
+            }
+            catch ( \Throwable $e )
+            {
+                $version = '';
+            }
+            $phpredis = $this->phpredisVersion !== null ? $this->phpredisVersion : phpversion( 'redis' );
+            $this->expireGt = self::versionSupportsExpireGt( $version, $phpredis );
+        }
+        return $this->expireGt;
+    }
+
+    /**
+     * Whether EXPIRE ... GT can be sent (pure): the server knows it from 7.0, and phpredis takes the mode argument
+     * of expire() from 6.0 (an older one throws ArgumentCountError). False when either version is unreadable.
+     *
+     * @param string $serverVersion redis_version of INFO server
+     * @param string|false $phpredisVersion phpversion( 'redis' )
+     * @return bool
+     */
+    public static function versionSupportsExpireGt( $serverVersion, $phpredisVersion )
+    {
+        foreach ( array( array( $serverVersion, '7.0.0' ), array( $phpredisVersion, '6.0.0' ) ) as $check )
+        {
+            $version = trim( (string) $check[0] );
+            if ( !preg_match( '/^\d+\.\d+/', $version ) || version_compare( $version, $check[1], '<' ) )
+                return false;
+        }
+        return true;
     }
 
     public function isEnabled()
     {
         return $this->enabled;
+    }
+
+    private function logError( $message )
+    {
+        if ( $this->logger !== null )
+            call_user_func( $this->logger, $message );
+        else
+            eZDebug::writeError( $message, __CLASS__ );
+    }
+
+    /**
+     * Runs one server operation. A server that fails, restarts or times out must not abort the page: on any
+     * Throwable the failure is logged (the operation and the key prefix, never a value), the cache is switched off
+     * for the rest of the request, and $fallback is returned. Once switched off, no further server call is made and
+     * there is no reconnect within the request (a second connect attempt against a dead server only doubles the wait).
+     * The next request starts with the configured state again.
+     *
+     * @param string $op short name of the operation, for the log
+     * @param callable $fn the server calls
+     * @param mixed $fallback returned when the operation did not run or failed
+     * @return mixed
+     */
+    private function call( $op, $fn, $fallback )
+    {
+        if ( !$this->enabled )
+            return $fallback;
+        try
+        {
+            return call_user_func( $fn );
+        }
+        catch ( \Throwable $e )
+        {
+            $this->enabled = false;
+            $this->logError( "Valkey cache: operation '$op' failed (key prefix '" . $this->prefix . "'), the cache is switched off for this request: "
+                             . get_class( $e ) . ': ' . $e->getMessage() );
+            return $fallback;
+        }
     }
 
     /**
@@ -268,6 +563,8 @@ class sevenxValkeyCacheBlock
      */
     public function get( $cacheKeys, $lock = true, $tries = 0, $nodeExpiry = 0, $subTreeExpiry = 0 )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
@@ -292,7 +589,9 @@ class sevenxValkeyCacheBlock
             return $this->localCache[$key];
         }
 
-        $content = $this->reader()->get( $key );
+        $content = $this->call( 'get', function () use ( $key ) { return $this->reader()->get( $key ); }, false );
+        if ( !$this->enabled )
+            return false;
 
         if ( !$lock )
         {
@@ -306,12 +605,19 @@ class sevenxValkeyCacheBlock
 
         if ( $content === false )
         {
-            // Try to take the generation lock.
-            $lockValue = microtime( true );
-            $gotLock = $this->redis->set( $lockKey, $lockValue, array( 'nx', 'ex' => $this->lockTtl ) );
+            // Try to take the generation lock. Its value is a token of this request: only the holder releases it.
+            $token = bin2hex( random_bytes( 16 ) );
+            $gotLock = $this->call( 'lock', function () use ( $lockKey, $token ) {
+                return $this->redis->set( $lockKey, $token, array( 'nx', 'ex' => $this->lockTtl ) );
+            }, false );
+            if ( !$this->enabled )
+                return false;
 
             if ( $gotLock )
             {
+                // Kept as stored: SET applies the serializer option, the arguments of a script are sent as they are.
+                $this->heldLocks[$lockKey] = $this->redis->_serialize( $token );
+                $this->registerShutdownRelease();
                 // Caller is responsible for generating and calling put().
                 return false;
             }
@@ -340,13 +646,13 @@ class sevenxValkeyCacheBlock
      */
     public function put( $cacheKeys, $content, $ttl = null, $subTreeExpiry = 0, $nodeExpiry = 0 )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
         $this->forRequest();
         $key = $this->cacheKeysToKey( $cacheKeys );
-        $lockKey = $this->lockKey( $key );
-        $metaKey = $this->metaKey( $key );
 
         if ( $ttl === null || $ttl <= 0 )
         {
@@ -356,38 +662,82 @@ class sevenxValkeyCacheBlock
         $subTreeExpiry = (int) $subTreeExpiry;
         $nodeExpiry = (int) $nodeExpiry;
 
-        $pipe = $this->redis->multi( Redis::PIPELINE );
-
-        if ( $subTreeExpiry || $nodeExpiry )
-        {
-            $pipe->hMSet( $metaKey, array(
-                'subtree_id' => $subTreeExpiry,
-                'node_id'    => $nodeExpiry,
-            ) );
-            $pipe->expire( $metaKey, $ttl );
-
+        $result = $this->call( 'put', function () use ( $key, $content, $ttl, $subTreeExpiry, $nodeExpiry ) {
+            $indexes = array();
             if ( $subTreeExpiry )
-            {
-                $pipe->sAdd( $this->subtreeIndexKey( $subTreeExpiry ), $key );
-                $pipe->expire( $this->subtreeIndexKey( $subTreeExpiry ), $ttl );
-            }
+                $indexes[] = $this->subtreeIndexKey( $subTreeExpiry );
             if ( $nodeExpiry )
+                $indexes[] = $this->nodeIndexKey( $nodeExpiry );
+            $expireGt = $indexes ? $this->supportsExpireGt() : false;
+            $now = $this->now();
+
+            // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
+            $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+
+            // positions in the results of the commands whose false means an error reply
+            $checked = array();
+            $slot = 0;
+            foreach ( $indexes as $indexKey )
             {
-                $pipe->sAdd( $this->nodeIndexKey( $nodeExpiry ), $key );
-                $pipe->expire( $this->nodeIndexKey( $nodeExpiry ), $ttl );
+                // Scored by the moment the entry expires: members past it (and the grace) are dropped here.
+                $pipe->zAdd( $indexKey, $now + $ttl, $key );
+                $checked[] = $slot++;
+                $pipe->zRemRangeByScore( $indexKey, '-inf', (string) ( $now - self::INDEX_PRUNE_GRACE ) );
+                $checked[] = $slot++;
+                // The index lives as long as its longest-lived entry: a shorter TTL written later must not cut it.
+                if ( $expireGt )
+                {
+                    // GT never sets a TTL on a key without one (that counts as infinite), so NX gives a new index its
+                    // first. Their false also means "not changed", so it cannot be told from an error and is not checked.
+                    $pipe->expire( $indexKey, $ttl, 'NX' );
+                    $pipe->expire( $indexKey, $ttl, 'GT' );
+                    $slot += 2;
+                }
+                else
+                {
+                    $pipe->eval( self::SCRIPT_EXPIRE_GT, array( $indexKey, $ttl ), 1 );
+                    $checked[] = $slot++;
+                }
+            }
+
+            $pipe->setEx( $key, $ttl, $content );
+            $checked[] = $slot++;
+            $results = $pipe->exec();
+            // exec() returns false, or one reply per command with false in the slot of one that got an error reply
+            if ( !is_array( $results ) || count( $results ) !== $slot )
+                throw new RedisException( 'The pipeline did not complete' );
+            foreach ( $checked as $i )
+                if ( !array_key_exists( $i, $results ) || $results[$i] === false )
+                    throw new RedisException( 'The pipeline did not complete' );
+            return true;
+        }, false );
+
+        if ( !$result )
+            return false;
+
+        // A writer that does not hold the lock (it gave up waiting) leaves the lock of the generating request alone.
+        $locks = $this->takeHeldLocksOf( array( $key ) );
+        if ( $locks )
+        {
+            // The entry is written: a lock that cannot be released (it expires with its TTL) must not switch the cache
+            // off for the rest of the request, so this is logged and not run through call().
+            try
+            {
+                $this->releaseLocks( $locks );
+            }
+            catch ( \Throwable $e )
+            {
+                $this->logError( "Valkey cache: the generation lock could not be released after a write (key prefix '" . $this->prefix
+                                 . "'), it expires with its TTL: " . get_class( $e ) . ': ' . $e->getMessage() );
             }
         }
-
-        $pipe->setEx( $key, $ttl, $content );
-        $pipe->del( $lockKey );
-        $result = $pipe->exec();
 
         if ( $this->useLocalCache )
         {
             $this->localCache[$key] = $content;
         }
 
-        return ( $result !== false );
+        return true;
     }
 
     /**
@@ -407,16 +757,30 @@ class sevenxValkeyCacheBlock
      */
     public function purgeByKey( $key )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
-        $this->forRequest();
+        $done = $this->call( 'purge', function () use ( $key ) {
+            $this->deleteEntry( $key );
+            return true;
+        }, false );
+        if ( !$done )
+            $this->logError( "Valkey cache: not purged: key $key" );
+        return $done;
+    }
+
+    /**
+     * Deletes an entry, releases its lock when this request holds it (the lock of another request stays: that
+     * request is still generating), and drops it from the local cache. Unguarded: call() wraps it.
+     */
+    private function deleteEntry( $key )
+    {
         $this->redis->del( $key );
-        $this->redis->del( $this->lockKey( $key ) );
-        $this->redis->del( $this->metaKey( $key ) );
+        $this->releaseLocks( $this->takeHeldLocksOf( array( $key ) ) );
 
         unset( $this->localCache[$key] );
-        return true;
     }
 
     /**
@@ -424,16 +788,7 @@ class sevenxValkeyCacheBlock
      */
     public function purgeByNode( $nodeID )
     {
-        if ( !$this->enabled )
-            return false;
-
-        // 1.0.2.7: in the index of every siteaccess, not only the one the change was made in (the admin)
-        foreach ( $this->installationPrefixes() as $prefix )
-            $this->purgeIndex( $prefix . 'idx:node:' . (int) $nodeID );
-        // 1.0.2.13: and every entry this process keeps in memory, also those an index no longer lists (an index
-        // expires on its own) and those of the node's prefetch, which is done again on the next read
-        $this->resetLocalCache();
-        return true;
+        return $this->purgeIndexes( 'node', (int) $nodeID );
     }
 
     /**
@@ -441,27 +796,89 @@ class sevenxValkeyCacheBlock
      */
     public function purgeBySubTree( $subtreeID )
     {
-        if ( !$this->enabled )
-            return false;
-
-        foreach ( $this->installationPrefixes() as $prefix )
-            $this->purgeIndex( $prefix . 'idx:subtree:' . (int) $subtreeID );
-        $this->resetLocalCache();
-        return true;
+        return $this->purgeIndexes( 'subtree', (int) $subtreeID );
     }
 
-    /** Purges every entry an index set lists, then the set. */
+    /**
+     * Purges the entries an index lists, in the index of every siteaccess of the installation (1.0.2.7), and the
+     * indexes. A purge that cannot be carried out, because the cache is off or the server fails, is logged by what
+     * was not purged, and returns false.
+     */
+    private function purgeIndexes( $kind, $id )
+    {
+        // 1.0.2.13: and every entry this process keeps in memory, also those an index no longer lists and those of a
+        // prefetch, which is done again on the next read
+        $this->resetLocalCache();
+        $done = false;
+        if ( $this->enabled )
+        {
+            $done = $this->call( "purge $kind", function () use ( $kind, $id ) {
+                foreach ( $this->installationPrefixes() as $prefix )
+                    $this->purgeIndex( $prefix . 'zidx:' . $kind . ':' . $id );
+                return true;
+            }, false );
+        }
+        if ( !$done )
+            $this->logError( "Valkey cache: not purged: $kind $id" );
+        return $done;
+    }
+
+    /**
+     * Purges every entry an index lists, then the index. The index is taken first with RENAME, so an entry that a
+     * concurrent request indexes while this runs lands in a fresh index and is purged by the next purge, instead of
+     * being deleted unseen with the old one. Every member goes, also those the score calls expired: this host's clock
+     * may run ahead of the server's, and deleting an expired key costs nothing. The keys are removed with UNLINK, a
+     * batch of members per call, in one pipeline; generation locks of other requests are not touched. A purge that
+     * fails after the take leaves the members only in the taken key, which expires with the entries; a later purge
+     * does not see them (known limit, README). Unguarded: call() wraps it.
+     */
     private function purgeIndex( $indexKey )
     {
-        $keys = $this->redis->sMembers( $indexKey );
-        if ( is_array( $keys ) )
+        $taken = $indexKey . ':purge:' . bin2hex( random_bytes( 8 ) );
+        // phpredis reports an error reply as false with the text in getLastError(), and only a lost connection as an
+        // exception; RENAME of a missing key is an error reply too: no index, nothing to purge. Any other reply is a failure.
+        try
         {
-            foreach ( $keys as $key )
-            {
-                $this->purgeByKey( $key );
-            }
+            $renamed = $this->redis->rename( $indexKey, $taken );
         }
-        $this->redis->del( $indexKey );
+        catch ( \Throwable $e )
+        {
+            if ( stripos( $e->getMessage(), 'no such key' ) !== false )
+                return;
+            throw $e;
+        }
+        if ( !$renamed )
+        {
+            $error = (string) $this->redis->getLastError();
+            $this->redis->clearLastError();
+            if ( stripos( $error, 'no such key' ) !== false )
+                return;
+            throw new RedisException( 'The index could not be taken: ' . $error );
+        }
+
+        $members = $this->redis->zRangeByScore( $taken, '-inf', '+inf' );
+        if ( !is_array( $members ) )
+            $members = array();
+
+        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        $commands = 0;
+        foreach ( array_chunk( $members, self::PURGE_BATCH ) as $batch )
+        {
+            if ( $this->useLocalCache )
+                foreach ( $batch as $key )
+                    unset( $this->localCache[$key] );
+            $pipe->unlink( $batch );
+            $commands++;
+        }
+        $pipe->unlink( $taken );
+        $commands++;
+
+        $results = $pipe->exec();
+        if ( !is_array( $results ) || count( $results ) !== $commands || in_array( false, $results, true ) )
+            throw new RedisException( 'The pipeline did not complete' );
+
+        // Locks stay with the requests generating those entries; only the locks this request holds are released.
+        $this->releaseLocks( $this->takeHeldLocksOf( $members ) );
     }
 
     /**
@@ -474,10 +891,11 @@ class sevenxValkeyCacheBlock
 
         $this->resetLocalCache();
 
-        foreach ( $this->installationPrefixes() as $prefix )
-            self::deleteKeys( $this->redis, $prefix );
-
-        return true;
+        return $this->call( 'flush', function () {
+            foreach ( $this->installationPrefixes() as $prefix )
+                self::deleteKeys( $this->redis, $prefix );
+            return true;
+        }, false );
     }
 
     public function clearAll()
@@ -486,8 +904,8 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * Deletes this installation's content view caches and {valkey-block} entries with their locks, metadata and node
-     * and subtree indexes, and keeps the compiled INI arrays (the INI keys of sevenxValkeyINICache that share the key
+     * Deletes this installation's content view caches and {valkey-block} entries with their locks and node and
+     * subtree indexes, and keeps the compiled INI arrays (the INI keys of sevenxValkeyINICache that share the key
      * prefix when InstallationHash is a fixed string). Called by sevenxValkeyCacheClearListener when the kernel clears
      * its content or template-block caches.
      *
@@ -503,16 +921,19 @@ class sevenxValkeyCacheBlock
             return false;
 
         $this->resetLocalCache();
-        foreach ( $this->installationPrefixes() as $prefix )
-            self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inikeys', 'inigen' ) );
-        return true;
+        return $this->call( 'clear', function () {
+            foreach ( $this->installationPrefixes() as $prefix )
+                self::deleteKeys( $this->redis, $prefix, array( 'ini', 'inigen' ) );
+            return true;
+        }, false );
     }
 
     /**
      * The key prefixes of the view caches and cache-blocks of every siteaccess of this installation that keeps them in
      * the same Valkey database as this one: this siteaccess's own first, then those of site.ini [SiteAccessSettings]
      * AvailableSiteAccessList[] and RelatedSiteAccessList[], each from that siteaccess's own site.ini and
-     * valkeycache.ini. A siteaccess whose settings cannot be read is left out with a warning.
+     * valkeycache.ini. A siteaccess whose settings cannot be read is left out with a warning. Each with both serializer
+     * markers (markedPrefixes()): a clear or purge from a process without igbinary must reach the entries of one with it.
      *
      * @return string[]
      */
@@ -541,10 +962,9 @@ class sevenxValkeyCacheBlock
                         'server' => $this->iniString( $valkeyIni, 'ValkeyCacheSettings', 'Host', '127.0.0.1' ) . ':'
                                   . $this->iniInt( $valkeyIni, 'ValkeyCacheSettings', 'Port', 6379 ) . '/'
                                   . $this->iniInt( $valkeyIni, 'ValkeyCacheSettings', 'Database', 0 ),
-                        // without a database and site name the hash is of the web host, unknown here, and without
-                        // any hash the prefix is the bare KeyPrefix, under which the keys of every other installation
-                        // on the server lie too: both are left out (null)
-                        'prefix' => $this->prefixOfSettings( $valkeyIni, $siteIni, null, true ),
+                        // without a database and site name, or without any hash (the bare KeyPrefix, under which the
+                        // keys of every other installation on the server lie too), it is left out (null)
+                        'prefix' => $this->prefixOfSettings( $valkeyIni, $siteIni, true ),
                         // 1.0.2.8: the content database it shows; node ids are only the same nodes in the same database
                         'database' => $this->databaseOf( $siteIni ),
                     );
@@ -555,8 +975,11 @@ class sevenxValkeyCacheBlock
                 }
             }
         }
-        $this->installationPrefixes = self::prefixesOnServer( $this->prefix, $this->host . ':' . $this->port . '/' . $this->db, $others,
-                                                              $this->databaseOf( eZINI::instance( 'site.ini' ) ) );
+        $own = substr( $this->prefix, 0, -strlen( $this->serializerMarker . ':' ) );
+        $this->installationPrefixes = self::markedPrefixes(
+            self::prefixesOnServer( $own, $this->host . ':' . $this->port . '/' . $this->db, $others,
+                                    $this->databaseOf( eZINI::instance( 'site.ini' ) ) ),
+            $this->serializerMarker );
         return $this->installationPrefixes;
     }
 
@@ -604,26 +1027,30 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * The key prefix of a siteaccess from its valkeycache.ini and site.ini: KeyPrefix, then the InstallationHash (with
-     * auto, installationHash() of its database and site name), ending in ':'.
+     * The key prefix of a siteaccess from its valkeycache.ini and site.ini, without the serializer marker: KeyPrefix,
+     * then the InstallationHash (with auto, installationHash() of its database server, port and name, its site name and
+     * the installation root), ending in ':'.
      *
      * @param eZINI $valkeyIni
      * @param eZINI $siteIni
-     * @param string|null $fallbackSeed the seed without a database and site name; null: no prefix (null returned)
-     * @param bool $requireHash true: null for a prefix without an installation hash (InstallationHash empty)
+     * @param bool $requireName true: null for a siteaccess without a database and site name, and for a prefix without
+     *                          an installation hash (InstallationHash empty)
      * @return string|null
      */
-    private function prefixOfSettings( $valkeyIni, $siteIni, $fallbackSeed, $requireHash = false )
+    private function prefixOfSettings( $valkeyIni, $siteIni, $requireName = false )
     {
         $installationHash = $this->iniString( $valkeyIni, 'ValkeyCacheSettings', 'InstallationHash', 'auto' );
         if ( $installationHash === 'auto' )
         {
-            $installationHash = self::installationHash( $this->iniValue( $siteIni, 'DatabaseSettings', 'Database', '' ),
-                                                        $this->iniValue( $siteIni, 'SiteSettings', 'SiteName', '' ), $fallbackSeed );
-            if ( $installationHash === null )
+            $database = trim( (string) $this->iniValue( $siteIni, 'DatabaseSettings', 'Database', '' ) );
+            $siteName = trim( (string) $this->iniValue( $siteIni, 'SiteSettings', 'SiteName', '' ) );
+            if ( $requireName && $database === '' && $siteName === '' )
                 return null;
+            $installationHash = self::installationHash( $this->iniValue( $siteIni, 'DatabaseSettings', 'Server', '' ),
+                                                        $this->iniValue( $siteIni, 'DatabaseSettings', 'Port', '' ),
+                                                        $database, $siteName, eZSys::rootDir() );
         }
-        if ( $requireHash && trim( (string) $installationHash ) === '' )
+        if ( $requireName && trim( (string) $installationHash ) === '' )
             return null;
         return self::keyPrefix( $this->iniString( $valkeyIni, 'ValkeyCacheSettings', 'KeyPrefix', 'sevenx_valkey_cache' ), $installationHash );
     }
@@ -644,25 +1071,55 @@ class sevenxValkeyCacheBlock
     }
 
     /**
-     * The installation hash of InstallationHash=auto (pure): the first 16 hex digits of the SHA-256 of
-     * "<database>|<site name>", or of $fallbackSeed when both are empty (null: none).
+     * The installation hash of InstallationHash=auto (pure): the first 12 hex digits of the SHA-256 of
+     * "<database server>|<port>|<database>|<site name>|<installation root>". Not the host name: every web host and the
+     * CLI of one installation share the keys, and two installations differ unless all five are equal.
      *
+     * @param string $server
+     * @param string $port
      * @param string $database
      * @param string $siteName
-     * @param string|null $fallbackSeed
-     * @return string|null
+     * @param string $root
+     * @return string
      */
-    public static function installationHash( $database, $siteName, $fallbackSeed )
+    public static function installationHash( $server, $port, $database, $siteName, $root )
     {
-        $seed = trim( (string) $database ) . '|' . trim( (string) $siteName );
-        if ( $seed === '|' )
-        {
-            if ( $fallbackSeed === null )
-                return null;
-            $seed = (string) $fallbackSeed;
-        }
+        $seed = implode( '|', array_map( function ( $part ) { return trim( (string) $part ); },
+                                         array( $server, $port, $database, $siteName, $root ) ) );
         // SHA-256 (not bcrypt): a cache key must be deterministic and fast
-        return substr( hash( 'sha256', $seed ), 0, 16 );
+        return substr( hash( 'sha256', $seed ), 0, 12 );
+    }
+
+    /**
+     * The serializer marker of the key prefix (pure): 'i' for igbinary (Redis::SERIALIZER_IGBINARY, 2), 'p' for any
+     * other. Written as values: a constant of Redis is a fatal error where the PHP redis extension is missing.
+     *
+     * @param int $serializer
+     * @return string
+     */
+    public static function serializerMarker( $serializer )
+    {
+        return (int) $serializer === 2 ? 'i' : 'p';
+    }
+
+    /**
+     * Key prefixes without a marker, each with both serializer markers (pure): the first with $own first, then the
+     * other, then those of the others, each once.
+     *
+     * @param string[] $prefixes ending in ':', the own first
+     * @param string $own the marker of this process
+     * @return string[]
+     */
+    public static function markedPrefixes( array $prefixes, $own )
+    {
+        $marked = array();
+        foreach ( array_values( $prefixes ) as $i => $prefix )
+        {
+            $markers = $i === 0 ? array( $own, $own === 'i' ? 'p' : 'i' ) : array( 'i', 'p' );
+            foreach ( $markers as $marker )
+                $marked[$prefix . $marker . ':'] = true;
+        }
+        return array_keys( $marked );
     }
 
     /**
@@ -711,6 +1168,8 @@ class sevenxValkeyCacheBlock
      */
     public function prefetchByNode( $nodeID )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
@@ -722,23 +1181,33 @@ class sevenxValkeyCacheBlock
         $this->prefetchedNodes[$nodeID] = true;
         $indexKey = $this->nodeIndexKey( $nodeID );
         // 1.0.2.4: only a small index is prefetched. An index lists every variant of every block of the node (one per
-        // user, address, siteaccess), never cleaned of expired ones: on se7enx.com an MGET of 2 300 keys, some
+        // user, address, siteaccess) that has not expired: on se7enx.com an MGET of 2 300 keys, some
         // megabytes, blocked Valkey for 20 ms and more to serve one block.
-        if ( !$this->useLocalCache || !self::shouldPrefetch( $this->reader()->sCard( $indexKey ), $this->prefetchMaxKeys ) )
-            return true;
-        $keys = $this->reader()->sMembers( $indexKey );
+        return $this->prefetchIndex( $indexKey );
+    }
 
-        if ( !is_array( $keys ) || empty( $keys ) )
+    /** Reads a small index and its entries into the local cache; false when the server failed. */
+    private function prefetchIndex( $indexKey )
+    {
+        if ( !$this->useLocalCache )
             return true;
+        return $this->call( 'prefetch', function () use ( $indexKey ) {
+            $reader = $this->reader();
+            // One member more than allowed is enough to tell that the index is too large
+            $keys = $reader->zRangeByScore( $indexKey, (string) $this->now(), '+inf',
+                                            array( 'limit' => array( 0, max( 0, (int) $this->prefetchMaxKeys ) + 1 ) ) );
+            if ( !is_array( $keys ) || !self::shouldPrefetch( count( $keys ), $this->prefetchMaxKeys ) )
+                return true;
 
-        $values = $this->reader()->mGet( $keys );
-        foreach ( $keys as $i => $key )
-        {
-            // 1.0.2.13: a key that has expired is not kept as false: get() then reads it and takes the lock
-            if ( is_array( $values ) && isset( $values[$i] ) && $values[$i] !== false )
-                $this->localCache[$key] = $values[$i];
-        }
-        return true;
+            $values = $reader->mGet( $keys );
+            foreach ( $keys as $i => $key )
+            {
+                // 1.0.2.13: a key that has expired is not kept as false: get() then reads it and takes the lock
+                if ( is_array( $values ) && isset( $values[$i] ) && $values[$i] !== false )
+                    $this->localCache[$key] = $values[$i];
+            }
+            return true;
+        }, false );
     }
 
     /**
@@ -746,6 +1215,8 @@ class sevenxValkeyCacheBlock
      */
     public function prefetchBySubTree( $subtreeID )
     {
+        // an object kept from an earlier request (a persistent worker's copy of its warm-up) starts this one afresh
+        $this->forRequest();
         if ( !$this->enabled )
             return false;
 
@@ -757,23 +1228,9 @@ class sevenxValkeyCacheBlock
         $this->prefetchedSubtrees[$subtreeID] = true;
         $indexKey = $this->subtreeIndexKey( $subtreeID );
         // 1.0.2.4: only a small index is prefetched. An index lists every variant of every block of the node (one per
-        // user, address, siteaccess), never cleaned of expired ones: on se7enx.com an MGET of 2 300 keys, some
+        // user, address, siteaccess) that has not expired: on se7enx.com an MGET of 2 300 keys, some
         // megabytes, blocked Valkey for 20 ms and more to serve one block.
-        if ( !$this->useLocalCache || !self::shouldPrefetch( $this->reader()->sCard( $indexKey ), $this->prefetchMaxKeys ) )
-            return true;
-        $keys = $this->reader()->sMembers( $indexKey );
-
-        if ( !is_array( $keys ) || empty( $keys ) )
-            return true;
-
-        $values = $this->reader()->mGet( $keys );
-        foreach ( $keys as $i => $key )
-        {
-            // 1.0.2.13: a key that has expired is not kept as false: get() then reads it and takes the lock
-            if ( is_array( $values ) && isset( $values[$i] ) && $values[$i] !== false )
-                $this->localCache[$key] = $values[$i];
-        }
-        return true;
+        return $this->prefetchIndex( $indexKey );
     }
 
     /**
@@ -788,39 +1245,20 @@ class sevenxValkeyCacheBlock
         return $this->prefix . md5( serialize( $cacheKeys ) );
     }
 
-    /**
-     * Helpers for the patched content/view.php content view cache path.
-     */
-    public static function contentViewRetrieve( $cachePath, $timestamp )
-    {
-        $content = self::instance()->get( $cachePath, false );
-        return ( $content === false ) ? null : $content;
-    }
-
-    public static function contentViewGenerate( $cachePath, $args )
-    {
-        $data = eZNodeviewfunctions::contentViewGenerate( false, $args );
-        return $data['content'];
-    }
-
     private function lockKey( $key )
     {
         return $key . ':lock';
     }
 
-    private function metaKey( $key )
-    {
-        return $key . ':meta';
-    }
-
+    // Sorted sets; the plain sets of earlier versions (idx:node:, idx:subtree:) are no longer read and expire on their own
     private function nodeIndexKey( $nodeID )
     {
-        return $this->prefix . 'idx:node:' . $nodeID;
+        return $this->prefix . 'zidx:node:' . $nodeID;
     }
 
     private function subtreeIndexKey( $subtreeID )
     {
-        return $this->prefix . 'idx:subtree:' . $subtreeID;
+        return $this->prefix . 'zidx:subtree:' . $subtreeID;
     }
 
     /**
@@ -864,6 +1302,46 @@ class sevenxValkeyCacheBlock
                 return $value;
         }
         return $default;
+    }
+
+    /**
+     * Opens a connection with a bounded connect time and read time, so a server that accepts no packets costs a
+     * request at most the connect timeout (the caller then continues without the cache) and a stalled reply at most
+     * the read timeout.
+     *
+     * @param object $redis a Redis connection (or a stand-in)
+     * @param string $host
+     * @param int $port
+     * @param bool $persistent use pconnect()
+     * @param float $connectTimeout seconds
+     * @param float $readTimeout seconds
+     * @throws Exception whatever the connection throws
+     */
+    public static function connectTo( $redis, $host, $port, $persistent, $connectTimeout, $readTimeout )
+    {
+        if ( $persistent )
+            $redis->pconnect( $host, $port, (float)$connectTimeout );
+        else
+            $redis->connect( $host, $port, (float)$connectTimeout );
+        // Redis::OPT_READ_TIMEOUT is 3 in phpredis; written as a value where the class constant may not exist
+        $option = defined( 'Redis::OPT_READ_TIMEOUT' ) ? constant( 'Redis::OPT_READ_TIMEOUT' ) : 3;
+        $redis->setOption( $option, (float)$readTimeout );
+    }
+
+    /**
+     * A timeout setting in seconds: a positive number as a float, anything else (empty, text, zero, negative) the default.
+     *
+     * @param mixed $value
+     * @param float $default
+     * @return float
+     */
+    public static function timeoutSetting( $value, $default )
+    {
+        if ( is_array( $value ) )
+            $value = reset( $value );
+        if ( is_numeric( $value ) && (float)$value > 0 )
+            return (float)$value;
+        return (float)$default;
     }
 
     private function iniString( $ini, $section, $variable, $default )

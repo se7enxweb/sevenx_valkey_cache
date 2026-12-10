@@ -19,7 +19,8 @@ class sevenxValkeyINICacheClearTestRedis
     public $scans = 0;
     public $calls = array();
     public function get( $k ) { $this->calls[] = 'get'; return isset( $this->data[$k] ) ? $this->data[$k] : false; }
-    public function set( $k, $v, $o = null ) { $this->calls[] = 'set'; $this->data[$k] = $v; $this->ttls[$k] = is_array( $o ) && isset( $o['ex'] ) ? $o['ex'] : null; return true; }
+    public $failSet = false;
+    public function set( $k, $v, $o = null ) { $this->calls[] = 'set'; if ( $this->failSet ) return false; $this->data[$k] = $v; $this->ttls[$k] = is_array( $o ) && isset( $o['ex'] ) ? $o['ex'] : null; return true; }
     public $ttls = array();
     public function incr( $k ) { $this->calls[] = 'incr'; $this->data[$k] = ( isset( $this->data[$k] ) ? (int)$this->data[$k] : 0 ) + 1; return $this->data[$k]; }
     public function hGet( $k, $f ) { $this->calls[] = 'hget'; return isset( $this->data[$k][$f] ) ? $this->data[$k][$f] : false; }
@@ -64,25 +65,36 @@ class sevenxValkeyINICacheClearTest extends PHPUnit\Framework\TestCase
         return $c;
     }
 
-    public function testClearRemovesTheIniKeysOfEveryWebHostOfThisInstallation()
+    public function testClearRaisesTheGenerationForEveryWebHostWithoutScanning()
     {
-        // the hashes the versions before 1.0.2.3 wrote, one per web host, listed in the installation's index set
+        // two web hosts of one installation share the generation key: a clear from a third host (the CLI) reaches both
+        $_SERVER['REQUEST_TIME_FLOAT'] = '900.1';
         $a = $this->host( 'aaaaaaaaaaaaaaaa' );
-        $r = new ReflectionMethod( 'sevenxValkeyINICache', 'indexKey' );
-        if ( PHP_VERSION_ID < 80100 ) $r->setAccessible( true );
+        $b = $this->host( 'bbbbbbbbbbbbbbbb' );
+        $a->save( '/var/cache/ini/site.php', array( 'v' => 'a' ) );
+        $before = $a->generation();
+        $this->assertSame( $before, $b->generation() );
+
+        $this->assertTrue( $this->host( 'cccccccccccccccc' )->clear() );
+
+        $_SERVER['REQUEST_TIME_FLOAT'] = '900.2';
         foreach ( array( 'aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb' ) as $h )
         {
-            $this->redis->data['sevenx_valkey_cache:' . $h . ':ini'][md5( '/var/cache/ini/site.php' )] = array( 'v' => $h );
-            $this->redis->sAdd( $r->invoke( $a ), 'sevenx_valkey_cache:' . $h . ':ini' );
+            $c = $this->host( $h );
+            $this->assertNotSame( $before, $c->generation(), $h );
+            $this->assertFalse( $c->load( '/var/cache/ini/site.php' ), $h );
         }
-        $this->assertArrayHasKey( 'sevenx_valkey_cache:aaaaaaaaaaaaaaaa:ini', $this->redis->data );
-        $this->assertArrayHasKey( 'sevenx_valkey_cache:bbbbbbbbbbbbbbbb:ini', $this->redis->data );
-
-        // the CLI (another host name) clears: both web hosts' keys go
-        $this->assertTrue( $this->host( 'cccccccccccccccc' )->clear() );
-        $this->assertArrayNotHasKey( 'sevenx_valkey_cache:aaaaaaaaaaaaaaaa:ini', $this->redis->data );
-        $this->assertArrayNotHasKey( 'sevenx_valkey_cache:bbbbbbbbbbbbbbbb:ini', $this->redis->data );
         $this->assertSame( 0, $this->redis->scans, 'clear() must never scan the shared key prefix' );
+    }
+
+    public function testClearReportsFailureWhenTheServerAnswersTheNewGenerationWithAnError()
+    {
+        $_SERVER['REQUEST_TIME_FLOAT'] = '950.1';
+        $c = $this->host( 'aaaaaaaaaaaaaaaa' );
+        $c->save( '/var/cache/ini/site.php', array( 'v' => 1 ) );
+        $this->redis->failSet = true;
+
+        $this->assertFalse( $c->clear() );
     }
 
     public function testClearLeavesOtherInstallationsAndOtherCachesAlone()
@@ -95,23 +107,6 @@ class sevenxValkeyINICacheClearTest extends PHPUnit\Framework\TestCase
         $this->assertArrayHasKey( 'sevenx_valkey_cache:ffffffffffffffff:ini', $this->redis->data );
         $this->assertArrayHasKey( 'sevenx_valkey_cache:aaaaaaaaaaaaaaaa:view:42', $this->redis->data );
         $this->assertArrayHasKey( 'PHPREDIS_SESSION:abc', $this->redis->data );
-    }
-
-    public function testAnIndexEntryOutsideThePrefixOrNotAnIniKeyIsNeverDeleted()
-    {
-        $c = $this->host( 'aaaaaaaaaaaaaaaa' );
-        $c->save( 'site.php', array( 'v' => 1 ) );
-        $r = new ReflectionMethod( 'sevenxValkeyINICache', 'indexKey' );
-        if ( PHP_VERSION_ID < 80100 ) $r->setAccessible( true );
-        $index = $r->invoke( $c );
-        $this->redis->data['PHPREDIS_SESSION:abc'] = array( 'x' => 1 );
-        $this->redis->data['sevenx_valkey_cache:aaaaaaaaaaaaaaaa:view:42'] = array( 'x' => 1 );
-        $this->redis->sAdd( $index, 'PHPREDIS_SESSION:abc' );
-        $this->redis->sAdd( $index, 'sevenx_valkey_cache:aaaaaaaaaaaaaaaa:view:42' );
-        $c->clear();
-        $this->assertArrayHasKey( 'PHPREDIS_SESSION:abc', $this->redis->data );
-        $this->assertArrayHasKey( 'sevenx_valkey_cache:aaaaaaaaaaaaaaaa:view:42', $this->redis->data );
-        $this->assertArrayNotHasKey( $index, $this->redis->data );
     }
 
     public function testAFixedInstallationHashHasOneKeyAndItGoes()

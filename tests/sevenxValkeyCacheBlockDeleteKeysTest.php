@@ -49,12 +49,12 @@ class sevenxValkeyCacheBlockDeleteKeysTest extends PHPUnit\Framework\TestCase
         $prefix = $this->base . 'abc*:';
         $blocks = array( $prefix . md5( 'view' ), $prefix . md5( 'view' ) . ':meta', $prefix . md5( 'view' ) . ':lock',
                          $prefix . 'idx:node:4563', $prefix . 'idx:subtree:2' );
-        $kept = array( $prefix . 'ini', $prefix . 'ini:gabc:' . md5( 'site.ini' ), $prefix . 'inigen:x', $prefix . 'inikeys:x',
+        $kept = array( $prefix . 'ini', $prefix . 'ini:gabc:' . md5( 'site.ini' ), $prefix . 'inigen:x',
                        $this->base . 'abcd:' . md5( 'other installation' ), $this->base . 'abc:' . md5( 'no star' ) );
         foreach ( array_merge( $blocks, $kept ) as $key )
             $this->redis->set( $key, '1' );
 
-        $this->assertSame( count( $blocks ), sevenxValkeyCacheBlock::deleteKeys( $this->redis, $prefix, array( 'ini', 'inikeys', 'inigen' ) ) );
+        $this->assertSame( count( $blocks ), sevenxValkeyCacheBlock::deleteKeys( $this->redis, $prefix, array( 'ini', 'inigen' ) ) );
         foreach ( $blocks as $key )
             $this->assertSame( 0, (int) $this->redis->exists( $key ), $key );
         foreach ( $kept as $key )

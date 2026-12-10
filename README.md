@@ -29,8 +29,12 @@ Developed and maintained by **7x** — https://se7enx.com
 ## Requirements
 
 * Exponential 6.0.15 or later
-* PHP redis or igbinary extension (php-redis is recommended)
-* A running Redis or Valkey server reachable from the web server
+* The PHP redis extension (`ext-redis`, required by `composer.json`); igbinary is optional and makes the
+  stored values smaller. phpredis 6 or later and a Redis 7.0 / Valkey server are needed for the `EXPIRE ... NX/GT`
+  that keeps the node and subtree indexes alive; with an older phpredis or server the extension falls back to a
+  small Lua script for the same effect.
+* A running Redis or Valkey server reachable from the web server. Authentication, TLS and Redis Cluster are not
+  supported by this version.
 
 ### Kernel integration
 
@@ -42,7 +46,19 @@ Exponential 6.0.15 is expected to ship the kernel hooks this extension needs:
   `loadCache()`, `saveCache()` and `resetCache()` for compiled INI arrays.
 
 If the kernel does not yet contain these calls, the same hooks can be applied
-as a manual patch.  The current rollout (which kernels are already patched) is
+as a manual patch (`doc/kernel_content_view.patch` for the content view; see the note at its top).
+
+Two settings of the extension's `settings/site.ini.append.php` apply to every siteaccess that loads it, and the
+extension relies on both:
+
+* `ContentSettings` `StaticCacheHandler=sevenxValkeyCacheHandler` is set globally. A siteaccess that needs another
+  static cache handler must override it, or content changes there will not purge the Valkey entries by node.
+* `ContentSettings` `ViewCacheTweaks[global]=ignore_userroles;...` is set without any check of the kernel. It keeps
+  the user's roles out of the view cache key, which is only safe with a kernel that keeps signed-in visitors out of
+  the shared view cache (the guard in `doc/kernel_content_view.patch`, in the Exponential 6.0.15 line).
+  On a kernel without that guard remove the `ViewCacheTweaks` lines.
+
+The current rollout (which kernels are already patched) is
 tracked in `/root/bin/doc/SEVENX_VALKEY_CACHE_ROLLOUT.md`.
 
 ## Installation
@@ -80,7 +96,13 @@ Then activate the extension and regenerate autoloads as described above.
 
 ## Configuration
 
-Configure the Redis/Valkey connection in `settings/override/valkeycache.ini.append.php`:
+Configure the Redis/Valkey connection in `settings/override/valkeycache.ini.append.php`. The extension reads its
+own `settings/valkeycache.ini.append.php` and then this global override (the override wins) directly from disk, because
+the INI cache and the clear script run before any siteaccess is known, so **they read only these two global
+files and ignore siteaccess-specific values of `[ValkeyCacheSettings]`**. The block and view cache also honours
+the siteaccess INI. Set `Host`, `Port` and `Database` in the global override, or the two caches may talk to
+different servers. The shipped
+`DefaultTTL` is 3600 seconds.
 
 ```ini
 [ValkeyCacheSettings]
@@ -138,6 +160,9 @@ number of INI files it reads:
 * Every array expires after `IniTTL` seconds plus a random part of up to
   `IniTTLJitter`, so arrays written together never all expire in the same
   second.
+* The installation hash of the INI cache (`InstallationHash=auto`) takes the database server, port and name from
+  `[DatabaseSettings]` in the global `settings/override/site.ini.append.php` only, as the INI cache runs before
+  any siteaccess is known. A database set only in a siteaccess file is not part of the hash.
 * `IniSharedAcrossHosts=enabled` keeps one copy for all web hosts of the
   installation, instead of one per host name. A compiled INI file is the same
   for every host of a siteaccess.
@@ -174,15 +199,17 @@ Values written by earlier versions are still read.
 
 Since 1.0.2.5 the generation is a random token, not a counter: a flush that
 deleted the counter made it start again at 0 and meet the arrays of before the
-last clear. The hashes written by versions before 1.0.2.3 are never read; the
-next clear removes them.
+last clear. The hashes written by versions before 1.0.2.3 are never read. A clear
+raises the generation and deletes the old hash of its own host; the arrays of
+earlier generations are not deleted, they expire after `IniTTL` seconds. The
+clear script deletes the old hash of the host it runs on as well.
 
 ## Reads from a local replica (1.0.2.4)
 
 With `ReadHost` and `ReadPort` set, every read (cache-blocks, the view cache,
 the compiled INI arrays) goes to that server, a replica of `Host` on the same
 machine, and falls back to `Host` when it does not answer. Writes, locks and
-clears always go to `Host`. A replica may lag a few milliseconds behind; a read
+clears always go to `Host`. Connecting to the replica waits at most `ConnectTimeout` (1.0 second by default). A replica may lag a few milliseconds behind; a read
 that misses an entry written a moment ago renders it again, as any miss does.
 
 A cache-block with node or subtree expiry prefetches the other entries of that
@@ -232,7 +259,7 @@ the rendered output stored in Redis/Valkey.
 
 Parameters:
 
-* `expiry` — TTL in seconds (default 7200).
+* `expiry` — TTL in seconds (default: `DefaultTTL` of `valkeycache.ini`, 3600).
 * `subtree_expiry` — Node id to use as a subtree dependency. When any node under
   this subtree changes, the block is purged.
 * `node_expiry` — Node id to use as a node dependency. When the node changes,
@@ -253,6 +280,31 @@ $content = $cache->get( 'my-key' );
 $cache->purge( 'my-key' );
 $cache->flush();
 ```
+
+### Clear script
+
+`bin/php/ezvalkeycacheclear.php` clears the kernel's caches, flushes this
+extension's keys in Valkey and regenerates the extension autoloads. It works
+while the extension is disabled, for example after removing an extension.
+
+```bash
+php extension/sevenx_valkey_cache/bin/php/ezvalkeycacheclear.php --dry-run
+php extension/sevenx_valkey_cache/bin/php/ezvalkeycacheclear.php
+```
+
+* Only the keys of this installation are flushed: the view caches and
+  cache-blocks of every siteaccess in `AvailableSiteAccessList[]` and
+  `RelatedSiteAccessList[]`, and the compiled INI arrays. Other installations
+  that use the same server and `KeyPrefix` keep their entries. `--dry-run`
+  names every key pattern it would flush.
+* `--all-installations` flushes every key under `KeyPrefix`, also those of
+  every other installation on the server, as earlier versions did. The
+  script warns when it is given.
+* The autoload map leaves out only extensions that are active nowhere: an
+  extension in `ActiveExtensions[]` or in any siteaccess's
+  `ActiveAccessExtensions[]` stays in it. When a siteaccess's settings cannot
+  be read, nothing is left out.
+* `--skip-ezcache`, `--skip-valkey` and `--skip-autoload` skip a step.
 
 ### Static cache handler
 
@@ -288,7 +340,9 @@ eZINI reads them by this extension's class name):
 caches and node-expiry entries of those nodes go through the node index, and
 the subtree-expiry entries of the nodes and their path up to the root through
 the subtree index. A site with `sevenxValkeyCacheHandler` as its static cache
-handler is cleared by that handler and not a second time.
+handler is cleared by that handler and not a second time. The root node (id 1) is
+never purged by subtree, as in the core subtree cache; an entry that expires with node 1 is purged
+by its TTL, by a clear, or by `purgeBySubTree( 1 )` called directly.
 
 Only the keys of this installation (its `KeyPrefix` and `InstallationHash`) are
 touched. Without the PHP redis extension, or with Valkey not answering, nothing
@@ -330,7 +384,56 @@ never stored, and the generation lock it took is released so waiting requests
 render it themselves. A positive `cache_ttl` is used as the lifetime instead of
 the fixed 3600 seconds. Kernels already patched need the new patch applied;
 The Exponential 6.0.15 kernel line carries the same logic in
-`kernel/private/classes/views/content/view.php` since 6fc5e24e2f.
+`kernel/private/classes/views/content/view.php`.
+
+## Upgrading to 1.0.2.14
+
+* **The cache starts cold once.** The key prefix of view caches and cache-blocks now carries the installation hash and
+  the serializer marker, and the node and subtree indexes are sorted sets under new keys (`zidx:`); the compiled
+  keys of the `{valkey-block}` template function change with it. Entries written by the previous version are not read
+  any more and are not removed by a clear: they expire by their TTL. Nor are the `idx:` sets of the previous version
+  read, so a publish does not purge entries written before the upgrade; they are gone with the cold start.
+* A staging and a production installation that use the same installation root share the INI generation
+  (the generation key is named after the root folder). Clearing the INI cache on one raises it for both.
+* The index entries of a node are pruned on every write, with a grace of 5 seconds past their expiry. An index
+  lists every variant (per user, address and siteaccess) of the blocks of a node, so the index of a busy node
+  holds as many members as it has live entries; a node with more than `PrefetchMaxKeys` entries is not prefetched.
+* The INI cache and the clear script read the connection settings from the extension's file and the global
+  override only (see "Configuration"); the block and view cache also honours siteaccess INI. Move `Host`, `Port` and
+  `Database` set in a siteaccess `valkeycache.ini.append.php` to the global override, so both caches use one server.
+* `ReadTimeout` (2.0 seconds) now applies to every reply, `ConnectTimeout` (1.0 second) to the replica too.
+* `ext-redis` is a hard requirement in `composer.json`; `minimum-stability` is no longer set.
+
+## Known limits
+
+* **Purge failure.** A purge takes the index of the node first (`RENAME`) and then deletes its members. If it fails
+  after taking the index (the server stops answering), the entries it listed stay until their TTL; a second purge
+  does not see them.
+* **Stale write.** A request that read old data before a purge may write it back after the purge. There is no
+  per-node version in the key.
+* **Locks.** A generation lock stays until `LockTTL` if the shutdown function does not run (a killed process). A
+  long-running worker (FrankenPHP, RoadRunner, Swoole) releases the locks of its last request only when it
+  starts the next one (`forRequest()`). A purge deletes only the locks its own request holds, never those of
+  other requests. Without `$_SERVER['REQUEST_TIME_FLOAT']` the per-request state is not reset.
+* **Timeouts.** A failing server costs a request at most `ConnectTimeout` or `ReadTimeout`, and the request then
+  runs without the cache. `ReadTimeout` also applies to the `SCAN` replies of a clear.
+* **SCAN, clusters.** Clears by key prefix (`flush()`, `clearBlocks()`, the clear script) walk the whole key space with
+  `SCAN`, which costs time on a large server, and they do not support Redis Cluster. Purges by node and subtree use
+  the indexes and do not scan.
+* **Prefetch.** A block with node or subtree expiry makes one round trip for the index and one for its entries;
+  blocks without an index are read one by one.
+* **Global expiry.** `global-template-block-cache` and direct calls to `expireAllViewCache()` are not translated
+  into purges of the entries kept in Valkey: those entries live until their TTL ends, unless the kernel's own
+  cache clear (and with it the clear listener) runs.
+* **Replica lag.** See "Reads from a local replica".
+
+## Security
+
+With the PHP serializer (no igbinary) a stored value is read with `unserialize()`. Anyone who can write to the
+Valkey server can therefore make the web servers instantiate objects of their choosing. Treat write access to the
+server as code execution on the web servers: bind it to a private interface or a Unix socket, restrict it
+with a firewall, and do not share it with untrusted tenants. Authentication, TLS and Redis Cluster are out of
+scope of this version, so network isolation is the protection.
 
 ## Implementation notes
 

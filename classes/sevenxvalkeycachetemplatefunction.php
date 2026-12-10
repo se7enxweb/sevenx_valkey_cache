@@ -21,7 +21,29 @@
 
 class sevenxValkeyCacheTemplateFunction
 {
-    const DEFAULT_TTL = 7200;
+    /**
+     * The block lifetime for an `expiry` parameter value: the value when it is a positive number of seconds,
+     * otherwise null, which makes the cache use its DefaultTTL setting. Shared by the compiled and the runtime
+     * path so both fall back to the same default.
+     */
+    public static function expiryOrNull( $value )
+    {
+        $value = (int) $value;
+        return $value > 0 ? $value : null;
+    }
+
+    /**
+     * The timestamp of the latest global template block expiry, or null when none was ever set. Shared by the
+     * compiled and the runtime path.
+     */
+    public static function globalExpiry()
+    {
+        $time = max(
+            eZExpiryHandler::getTimestamp( 'global-template-block-cache', -1 ),
+            eZExpiryHandler::getTimestamp( 'template-block-cache', -1 )
+        );
+        return $time > 0 ? $time : null;
+    }
 
     /// Name of the template function.
     public $BlockName;
@@ -102,10 +124,10 @@ class sevenxValkeyCacheTemplateFunction
 
         $code .= "if ( !" . $ignoreContentExpiryCode . " )\n";
         $code .= "{\n";
-        $code .= "    " . $cacheKeysVar . "['globalExpiry'] = max(\n";
-        $code .= "        eZExpiryHandler::getTimestamp( 'global-template-block-cache', -1 ),\n";
-        $code .= "        eZExpiryHandler::getTimestamp( 'template-block-cache', -1 )\n";
-        $code .= "    );\n";
+        $code .= "    \$valkeyGlobalExpiry_{$placementHash} = sevenxValkeyCacheTemplateFunction::globalExpiry();\n";
+        $code .= "    if ( \$valkeyGlobalExpiry_{$placementHash} !== null )\n";
+        $code .= "        " . $cacheKeysVar . "['globalExpiry'] = \$valkeyGlobalExpiry_{$placementHash};\n";
+        $code .= "    unset( \$valkeyGlobalExpiry_{$placementHash} );\n";
         $code .= "}\n";
 
         $code .= $cacheBlockVar . " = sevenxValkeyCacheBlock::instance();\n";
@@ -167,15 +189,10 @@ class sevenxValkeyCacheTemplateFunction
             }
         }
 
-        $expiry = self::DEFAULT_TTL;
+        $expiry = null;
         if ( isset( $functionParameters['expiry'] ) )
         {
-            $value = $tpl->elementValue( $functionParameters['expiry'], $rootNamespace, $currentNamespace, $functionPlacement );
-            $value = (int) $value;
-            if ( $value > 0 )
-            {
-                $expiry = $value;
-            }
+            $expiry = self::expiryOrNull( $tpl->elementValue( $functionParameters['expiry'], $rootNamespace, $currentNamespace, $functionPlacement ) );
         }
 
         $subtreeExpiry = 0;
@@ -204,9 +221,8 @@ class sevenxValkeyCacheTemplateFunction
 
         if ( !$ignoreContentExpiry )
         {
-            $globalExpiryTime = eZExpiryHandler::getTimestamp( 'template-block-cache', -1 );
-            $globalExpiryTime = max( eZExpiryHandler::getTimestamp( 'global-template-block-cache', -1 ), $globalExpiryTime );
-            if ( $globalExpiryTime > 0 )
+            $globalExpiryTime = self::globalExpiry();
+            if ( $globalExpiryTime !== null )
             {
                 $cacheKeysData['globalExpiry'] = $globalExpiryTime;
             }
@@ -265,7 +281,7 @@ class sevenxValkeyCacheTemplateFunction
              !eZTemplateNodeTool::isConstantElement( $parameters['expiry'] ) )
         {
             $newNodes[] = eZTemplateNodeTool::createVariableNode( false, $parameters['expiry'], false, array(), 'valkeyExpiry_' . $placementHash );
-            return "( \$valkeyExpiry_{$placementHash} > 0 ? \$valkeyExpiry_{$placementHash} : null )";
+            return "sevenxValkeyCacheTemplateFunction::expiryOrNull( \$valkeyExpiry_{$placementHash} )";
         }
 
         $expiry = isset( $parameters['expiry'] ) ? eZTemplateNodeTool::elementConstantValue( $parameters['expiry'] ) : null;

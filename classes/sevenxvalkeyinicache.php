@@ -39,8 +39,6 @@
 
 class sevenxValkeyINICache
 {
-    const INI_FILE = 'extension/sevenx_valkey_cache/settings/valkeycache.ini.append.php';
-
     private static $instance;
 
     private $redis;
@@ -63,6 +61,8 @@ class sevenxValkeyINICache
     private $readHost = '';
     private $readPort = 6379;
     private $connectArgs = array();
+    private $connectTimeout = 1.0;
+    private $readTimeout = 2.0;
     /** Redis::SERIALIZER_NONE (0), written as its value: a constant of Redis here is a fatal error where the PHP redis extension is missing */
     private $serializer = 0;
 
@@ -94,6 +94,8 @@ class sevenxValkeyINICache
         {
             return;
         }
+        if ( !class_exists( 'sevenxValkeyCacheBlock' ) )
+            require_once __DIR__ . '/sevenxvalkeycacheblock.php';
 
         $settings = $this->rawSettings();
         if ( $settings['IniCache'] !== 'enabled' )
@@ -126,14 +128,15 @@ class sevenxValkeyINICache
         $this->readHost = trim( (string) $settings['ReadHost'] );
         $this->readPort = (int) $settings['ReadPort'];
         $this->connectArgs = array( $host, $port, $db, $settings['Persistent'] === 'enabled' );
+        $this->connectTimeout = sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 );
+        $this->readTimeout = sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 );
 
         try
         {
             $this->redis = new Redis();
-            if ( $settings['Persistent'] === 'enabled' )
-                $this->redis->pconnect( $host, $port );
-            else
-                $this->redis->connect( $host, $port );
+            sevenxValkeyCacheBlock::connectTo( $this->redis, $host, $port, $settings['Persistent'] === 'enabled',
+                sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 ),
+                sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 ) );
             $this->redis->select( $db );
 
             if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
@@ -155,7 +158,7 @@ class sevenxValkeyINICache
     }
 
     /**
-     * Read valkeycache.ini directly to avoid recursion through eZINI.
+     * Read valkeycache.ini directly to avoid recursion through eZINI: the extension's file, then the global override.
      */
     private function rawSettings()
     {
@@ -165,7 +168,7 @@ class sevenxValkeyINICache
             'Database'         => 0,
             'KeyPrefix'        => 'sevenx_valkey_cache:',
             'InstallationHash' => 'auto',
-            'IniCache'         => 'disabled',
+            'IniCache'         => 'enabled',
             'DefaultTTL'       => 3600,
             'Persistent'       => 'disabled',
             'IniLocalCache'    => 'enabled',
@@ -175,74 +178,91 @@ class sevenxValkeyINICache
             'IniTTLJitter'     => 8640,
             'ReadHost'         => '',
             'ReadPort'         => 6379,
+            'ConnectTimeout'   => 1.0,
+            'ReadTimeout'      => 2.0,
         );
 
-        $file = __DIR__ . '/../../../' . self::INI_FILE;
-        if ( !file_exists( $file ) )
-            return $defaults;
+        if ( !class_exists( 'sevenxValkeyCacheSettingsFile' ) )
+            require_once __DIR__ . '/sevenxvalkeycachesettingsfile.php';
 
-        $content = file_get_contents( $file );
-        if ( $content === false )
-            return $defaults;
-
-        // Strip the PHP wrapper used by eZ Publish .ini.append.php files
-        $content = preg_replace( '@^\s*<\?php\s*/\*\s*#\?ini[^\n]*\n@', '', $content );
-        $content = preg_replace( '@\s*\*/\s*\?>\s*$@', '', $content );
-
-        // PHP 8's parse_ini_string does not accept # as a comment character,
-        // while eZ Publish .ini files commonly use it. Remove # comments first.
-        $lines = explode( "\n", $content );
-        $clean = array();
-        foreach ( $lines as $line )
-        {
-            $line = preg_replace( '/^\s*#.*$/', '', $line );
-            if ( trim( $line ) !== '' )
-                $clean[] = $line;
-        }
-        $content = implode( "\n", $clean );
-
-        $parsed = @parse_ini_string( $content, false, INI_SCANNER_RAW );
-        if ( $parsed === false )
-            return $defaults;
-
-        foreach ( $parsed as $key => $value )
-        {
-            if ( isset( $defaults[$key] ) )
-                $defaults[$key] = $value;
-        }
-
-        return $defaults;
+        return sevenxValkeyCacheSettingsFile::read( $defaults, self::installationRoot() );
     }
 
     /**
-     * Build a short, deterministic hash that uniquely identifies this installation.
+     * Build a short, deterministic hash that uniquely identifies this installation: of its root and the database of
+     * its global settings override (databaseOfSettings()), so two installations in the same folder on other database
+     * servers (staging and production on one Valkey) keep apart; per host unless shared across hosts.
+     *
+     * @param bool $sharedAcrossHosts
+     * @param string|null $database databaseOfSettings(); null: read it
      */
-    private function computeInstallationHash( $sharedAcrossHosts = false )
+    private function computeInstallationHash( $sharedAcrossHosts = false, $database = null )
     {
-        if ( $sharedAcrossHosts )
-            return substr( hash( 'sha256', trim( self::installationRoot() ) . '|ini' ), 0, 16 );
+        if ( $database === null )
+            $database = self::databaseOfSettings( self::installationRoot() );
         $host = isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : php_uname( 'n' );
+        return self::installationHashOf( self::installationRoot(), $host, $database, $sharedAcrossHosts );
+    }
 
-        return substr( hash( 'sha256', trim( self::installationRoot() ) . '|' . trim( $host ) ), 0, 16 );
+    /**
+     * The InstallationHash=auto of the INI cache (pure): 16 hex digits of the SHA-256 of "<root>|ini|<database>" when
+     * shared across hosts, else of "<root>|<host>|<database>".
+     *
+     * @param string $root
+     * @param string $host
+     * @param string $database databaseOfSettings()
+     * @param bool $sharedAcrossHosts
+     * @return string
+     */
+    public static function installationHashOf( $root, $host, $database, $sharedAcrossHosts )
+    {
+        $middle = $sharedAcrossHosts ? 'ini' : trim( (string) $host );
+        return substr( hash( 'sha256', trim( (string) $root ) . '|' . $middle . '|' . $database ), 0, 16 );
+    }
+
+    /**
+     * The part of the generation key and the index set key that names the installation (pure): 16 hex digits of the
+     * SHA-256 of its root.
+     *
+     * @param string $root
+     * @return string
+     */
+    public static function rootKeyOf( $root )
+    {
+        return substr( hash( 'sha256', trim( (string) $root ) ), 0, 16 );
+    }
+
+    /**
+     * Server, Port and Database of [DatabaseSettings] in settings/override/site.ini.append.php below $root, as
+     * "<server>|<port>|<database>" ('' for each one not set). Read from the file: this runs before eZINI, and a
+     * siteaccess is not known yet, so the database of a siteaccess's own settings is not seen here.
+     *
+     * @param string $root the installation root
+     * @return string
+     */
+    public static function databaseOfSettings( $root )
+    {
+        $values = array( 'Server' => '', 'Port' => '', 'Database' => '' );
+        $content = @file_get_contents( rtrim( (string) $root, '/' ) . '/settings/override/site.ini.append.php' );
+        $section = '';
+        foreach ( is_string( $content ) ? preg_split( '/\r?\n/', $content ) : array() as $line )
+        {
+            $line = trim( $line );
+            if ( preg_match( '/^\[([^\]]+)\]$/', $line, $m ) )
+                $section = trim( $m[1] );
+            else if ( $section === 'DatabaseSettings' && preg_match( '/^(Server|Port|Database)\s*=(.*)$/', $line, $m ) )
+                $values[$m[1]] = trim( $m[2] );
+        }
+        return implode( '|', $values );
     }
 
     /**
      * The installation's root folder (the same for every web host and the CLI).
      */
-    private static function installationRoot()
+    public static function installationRoot()
     {
         $root = @realpath( dirname( __DIR__, 3 ) );
         return $root === false ? dirname( __DIR__, 3 ) : $root;
-    }
-
-    /**
-     * The set that lists every INI hash key this installation has written. With InstallationHash=auto each web host
-     * (and the CLI) has a key of its own; clear() needs all of them without scanning the shared key prefix, which
-     * other installations use too.
-     */
-    private function indexKey()
-    {
-        return $this->basePrefix . 'inikeys:' . substr( hash( 'sha256', trim( self::installationRoot() ) ), 0, 16 );
     }
 
     /**
@@ -376,10 +396,7 @@ class sevenxValkeyINICache
         try
         {
             $r = new Redis();
-            if ( $persistent )
-                $r->pconnect( $this->readHost, $this->readPort, 0.5 );
-            else
-                $r->connect( $this->readHost, $this->readPort, 0.5 );
+            sevenxValkeyCacheBlock::connectTo( $r, $this->readHost, $this->readPort, $persistent, $this->connectTimeout, $this->readTimeout );
             $r->select( (int) $db );
             $r->setOption( Redis::OPT_SERIALIZER, $this->serializer );
             $this->reader = $r;
@@ -396,7 +413,7 @@ class sevenxValkeyINICache
      */
     private function generationKey()
     {
-        return $this->basePrefix . 'inigen:' . substr( hash( 'sha256', trim( self::installationRoot() ) ), 0, 16 );
+        return $this->basePrefix . 'inigen:' . self::rootKeyOf( self::installationRoot() );
     }
 
     /** The key of one INI array in one generation */
@@ -540,8 +557,8 @@ class sevenxValkeyINICache
         try
         {
             // 1.0.2.5: a new random generation, not a counter: a deleted key that starts again at 1 met old entries
-            $this->rawSet( $this->generationKey(), self::newGeneration() );
-            return true;
+            // false is an error reply of the server (an exception is thrown for a connection that fails)
+            return $this->rawSet( $this->generationKey(), self::newGeneration() ) !== false;
         }
         catch ( Exception $e )
         {
@@ -641,10 +658,12 @@ class sevenxValkeyINICache
     }
 
     /**
-     * Remove every compiled INI cache entry of THIS installation stored in Redis: its own hash key and the keys of its
-     * other web hosts (InstallationHash=auto gives each host one), found in the installation's index set, never by
-     * scanning the shared key prefix. Called by eZCache when the INI caches are cleared (ezcache --clear-tag=ini,
-     * --clear-id=ini/global_ini, --clear-all).
+     * Drops every compiled INI array of THIS installation by raising the generation: no node and no process reads an
+     * array of an earlier generation again, and those arrays expire on their own (IniTTL). Also deletes the hash key of
+     * this host that versions before 1.0.2.3 wrote. Called by eZCache when the INI caches are cleared (ezcache --clear-tag=ini,
+     * --clear-id=ini/global_ini, --clear-all). Best effort: if the server does not accept the new generation, nothing
+     * is dropped and the arrays are kept until their TTL; the result then is false. Hash keys of other hosts that old versions wrote are never read and
+     * not removed by a clear.
      *
      * @return bool
      */
@@ -653,26 +672,15 @@ class sevenxValkeyINICache
         if ( !$this->isEnabled() )
             return false;
 
-        $this->bumpGeneration();
-        $keys = array( $this->iniHashKey() => true );
+        $raised = $this->bumpGeneration();
         try
         {
-            $members = $this->redis->sMembers( $this->indexKey() );
+            $this->redis->del( $this->iniHashKey() );
         }
         catch ( Exception $e )
         {
-            $members = array();
         }
-        foreach ( is_array( $members ) ? $members : array() as $key )
-        {
-            // only INI hash keys under this KeyPrefix, as save() writes them
-            if ( is_string( $key ) && strpos( $key, $this->basePrefix ) === 0 && substr( $key, -4 ) === ':ini' )
-                $keys[$key] = true;
-        }
-        foreach ( array_keys( $keys ) as $key )
-            $this->redis->del( $key );
-        $this->redis->del( $this->indexKey() );
-        return true;
+        return $raised;
     }
 
     private function __clone() {}

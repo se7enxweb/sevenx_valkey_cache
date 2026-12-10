@@ -6,62 +6,33 @@
 //
 // 1.0.2.13: the in-memory LocalCache belongs to one request. A persistent worker (Velocity) kept its entries for
 // every later request, so a purge in Valkey did not reach a page the worker held in memory until it was restarted.
-// No Valkey and no kernel needed: the object is built without its constructor around a stand-in for the connection.
+// No Valkey and no kernel needed: forTests() builds the object around the in-memory connection fake.
 //
 
-require_once __DIR__ . '/../classes/sevenxvalkeycacheblock.php';
-
-/** A stand-in for the Redis connection: a key/value store and sets, counting its reads. */
-class sevenxValkeyCacheBlockLocalCacheTestStore
-{
-    public $values = array();
-    public $sets = array();
-    public $reads = 0;
-
-    public function get( $key )
-    {
-        $this->reads++;
-        return array_key_exists( $key, $this->values ) ? $this->values[$key] : false;
-    }
-
-    public function del( $key )
-    {
-        unset( $this->values[$key], $this->sets[$key] );
-        return 1;
-    }
-
-    public function sMembers( $key )
-    {
-        return isset( $this->sets[$key] ) ? array_keys( $this->sets[$key] ) : array();
-    }
-
-    public function sCard( $key )
-    {
-        return isset( $this->sets[$key] ) ? count( $this->sets[$key] ) : 0;
-    }
-
-    public function mGet( array $keys )
-    {
-        $this->reads++;
-        $out = array();
-        foreach ( $keys as $key )
-            $out[] = array_key_exists( $key, $this->values ) ? $this->values[$key] : false;
-        return $out;
-    }
-}
+if ( !class_exists( 'sevenxValkeyCacheBlock' ) )
+    require_once __DIR__ . '/../classes/sevenxvalkeycacheblock.php';
+require_once __DIR__ . '/Fake/InMemoryRedis.php';
 
 class sevenxValkeyCacheBlockLocalCacheTest extends PHPUnit\Framework\TestCase
 {
+    private $hadRequestTime;
     private $savedRequestTime;
+    /** @var InMemoryRedis */
+    private $store;
 
     protected function setUp(): void
     {
-        $this->savedRequestTime = isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? $_SERVER['REQUEST_TIME_FLOAT'] : null;
+        $this->hadRequestTime = array_key_exists( 'REQUEST_TIME_FLOAT', $_SERVER );
+        $this->savedRequestTime = $this->hadRequestTime ? $_SERVER['REQUEST_TIME_FLOAT'] : null;
+        $this->store = new InMemoryRedis();
     }
 
     protected function tearDown(): void
     {
-        $_SERVER['REQUEST_TIME_FLOAT'] = $this->savedRequestTime;
+        if ( $this->hadRequestTime )
+            $_SERVER['REQUEST_TIME_FLOAT'] = $this->savedRequestTime;
+        else
+            unset( $_SERVER['REQUEST_TIME_FLOAT'] );
         $this->setStatic( 'instance', null );
     }
 
@@ -73,23 +44,11 @@ class sevenxValkeyCacheBlockLocalCacheTest extends PHPUnit\Framework\TestCase
         $p->setValue( null, $value );
     }
 
-    /** A cache object as the constructor would make it with LocalCache=enabled, on the stand-in store. */
-    private function cache( sevenxValkeyCacheBlockLocalCacheTestStore $store )
+    /** A cache object as the constructor would make it with LocalCache=enabled, on the in-memory store. */
+    private function cache()
     {
-        $class = new ReflectionClass( 'sevenxValkeyCacheBlock' );
-        $cache = $class->newInstanceWithoutConstructor();
-        $set = array(
-            'redis' => $store, 'reader' => $store, 'enabled' => true, 'useLocalCache' => true,
-            'prefix' => 'test:', 'installationPrefixes' => array( 'test:' ), 'prefetchMaxKeys' => 32,
-        );
-        foreach ( $set as $name => $value )
-        {
-            $p = $class->getProperty( $name );
-            if ( PHP_VERSION_ID < 80100 )
-                $p->setAccessible( true );
-            $p->setValue( $cache, $value );
-        }
-        return $cache;
+        return sevenxValkeyCacheBlock::forTests( $this->store, array( 'prefetchMaxKeys' => 32, 'logger' => function ( $m ) {},
+            'clock' => function () { return $this->store->now(); } ) );
     }
 
     private function startRequest( $time )
@@ -97,59 +56,65 @@ class sevenxValkeyCacheBlockLocalCacheTest extends PHPUnit\Framework\TestCase
         $_SERVER['REQUEST_TIME_FLOAT'] = $time;
     }
 
+    /** Reads of entries sent to the store (GET and MGET). */
+    private function reads()
+    {
+        return count( $this->store->callsTo( 'get' ) ) + count( $this->store->callsTo( 'mget' ) );
+    }
+
     public function testOneRequestReadsAnEntryFromValkeyOnce()
     {
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
+        $cache = $this->cache();
         $key = $cache->cacheKeysToKey( 'view-1' );
-        $store->values[$key] = 'old page';
+        $this->store->set( $key, 'old page' );
 
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $this->assertSame( 'old page', $cache->get( 'view-1', false ) );
         $this->assertSame( 'old page', $cache->get( 'view-1', false ) );
-        $this->assertSame( 1, $store->reads, 'the second read of one request is served from memory' );
+        $this->assertSame( 1, $this->reads(), 'the second read of one request is served from memory'  );
     }
 
     public function testTwoRequestsDoNotShareLocalEntries()
     {
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
+        $cache = $this->cache();
         $key = $cache->cacheKeysToKey( 'view-1' );
-        $store->values[$key] = 'old page';
+        $this->store->set( $key, 'old page' );
 
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $this->assertSame( 'old page', $cache->get( 'view-1', false ) );
         $this->assertSame( 1, $cache->localCacheCount() );
 
         // another process (the admin) purges the entry in Valkey and the page is rendered again
-        $store->values[$key] = 'new page';
+        $this->store->set( $key, 'new page' );
 
         $this->startRequest( 1000.2 );
         $this->assertSame( 'new page', $cache->get( 'view-1', false ), 'the next request reads Valkey, not the old copy' );
-        $this->assertSame( 2, $store->reads );
+        $this->assertSame( 2, $this->reads()  );
     }
 
     public function testTheObjectAWorkerKeptFromItsWarmUpStartsEmpty()
     {
         // a Velocity worker serves its requests with the object its warm-up (or its first request) made
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
+        $cache = $this->cache();
         $key = $cache->cacheKeysToKey( 'view-1' );
-        $store->values[$key] = 'warm-up page';
+        $this->store->set( $key, 'warm-up page' );
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $cache->get( 'view-1', false );
 
-        unset( $store->values[$key] );
+        $this->store->del( $key );
         $this->startRequest( 1000.3 );
         $this->assertFalse( $cache->get( 'view-1', false ), 'a purged entry is not served from memory' );
     }
 
     public function testThePreinputListenerEmptiesTheLocalCache()
     {
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
-        $store->values[$cache->cacheKeysToKey( 'view-1' )] = 'page';
+        $cache = $this->cache();
+        $this->store->set( $cache->cacheKeysToKey( 'view-1' ), 'page' );
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $cache->get( 'view-1', false );
         $this->assertSame( 1, $cache->localCacheCount() );
 
@@ -170,36 +135,36 @@ class sevenxValkeyCacheBlockLocalCacheTest extends PHPUnit\Framework\TestCase
 
     public function testAPurgeByNodeClearsTheLocalEntries()
     {
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
+        $cache = $this->cache();
         $indexed = $cache->cacheKeysToKey( 'view-node-62' );
         $unlisted = $cache->cacheKeysToKey( 'view-node-62-variant' );
-        $store->values[$indexed] = 'old';
-        $store->values[$unlisted] = 'old variant';
-        $store->sets['test:idx:node:62'] = array( $indexed => true );
+        $this->store->set( $indexed, 'old' );
+        $this->store->set( $unlisted, 'old variant' );
+        $this->store->zAdd( 'test:zidx:node:62', $this->store->now() + 3600, $indexed );
 
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $cache->get( 'view-node-62', false );
         $cache->get( 'view-node-62-variant', false );
         $this->assertSame( 2, $cache->localCacheCount() );
 
         $cache->purgeByNode( 62 );
         $this->assertSame( 0, $cache->localCacheCount(), 'also the entry the index no longer lists' );
-        $this->assertArrayNotHasKey( $indexed, $store->values );
+        $this->assertSame( 0, $this->store->exists( $indexed ) );
 
-        $store->values[$unlisted] = 'new variant';
+        $this->store->set( $unlisted, 'new variant' );
         $this->assertSame( 'new variant', $cache->get( 'view-node-62-variant', false ) );
     }
 
     public function testAPurgeBySubTreeClearsTheLocalEntries()
     {
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
+        $cache = $this->cache();
         $key = $cache->cacheKeysToKey( 'view-sub' );
-        $store->values[$key] = 'old';
-        $store->sets['test:idx:subtree:2'] = array( $key => true );
+        $this->store->set( $key, 'old' );
+        $this->store->zAdd( 'test:zidx:subtree:2', $this->store->now() + 3600, $key );
 
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $cache->get( 'view-sub', false );
         $cache->purgeBySubTree( 2 );
         $this->assertSame( 0, $cache->localCacheCount() );
@@ -208,14 +173,14 @@ class sevenxValkeyCacheBlockLocalCacheTest extends PHPUnit\Framework\TestCase
 
     public function testAPrefetchKeepsNoMissAsAnEntry()
     {
-        $store = new sevenxValkeyCacheBlockLocalCacheTestStore();
-        $cache = $this->cache( $store );
+        $cache = $this->cache();
         $present = $cache->cacheKeysToKey( 'a' );
         $expired = $cache->cacheKeysToKey( 'b' );
-        $store->values[$present] = 'A';
-        $store->sets['test:idx:node:7'] = array( $present => true, $expired => true );
+        $this->store->set( $present, 'A' );
+        $this->store->zAdd( 'test:zidx:node:7', $this->store->now() + 3600, $present, $this->store->now() + 3600, $expired );
 
         $this->startRequest( 1000.1 );
+        $cache->forRequest();
         $cache->prefetchByNode( 7 );
         $this->assertSame( 1, $cache->localCacheCount() );
     }

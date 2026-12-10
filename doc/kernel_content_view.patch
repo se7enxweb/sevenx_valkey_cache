@@ -1,3 +1,10 @@
+Kernel patch for kernels that do not carry the view cache logic themselves; it is not a complete copy of
+kernel/content/view.php. It sends the content view through sevenxValkeyCacheBlock, keeps signed-in visitors out of
+the shared view cache (the cache key leaves out the user's roles with ViewCacheTweaks ignore_userroles), never
+stores a view whose template set cache_ttl=0 and uses a positive cache_ttl as the lifetime. Apply it with
+"patch -p0" from the installation root. The extension's ContentSettings ViewCacheTweaks lines are only safe on a
+kernel that has this guard: apply this patch again on kernels patched with an earlier version of it.
+
 diff --git kernel/content/view.php kernel/content/view.php
 --- kernel/content/view.php
 +++ kernel/content/view.php
