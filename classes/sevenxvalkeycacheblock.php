@@ -200,7 +200,7 @@ class sevenxValkeyCacheBlock
         }
         catch ( Exception $e )
         {
-            eZDebug::writeError( 'Could not connect to Redis/Valkey at ' . $this->host . ':' . $this->port . ': ' . $e->getMessage(), __METHOD__ );
+            $this->logError( 'Could not connect to Redis/Valkey at ' . $this->host . ':' . $this->port . ': ' . $e->getMessage() );
             $this->redis = null;
             $this->enabled = false;
         }
