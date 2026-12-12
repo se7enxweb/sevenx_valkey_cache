@@ -309,4 +309,34 @@ class sevenxValkeyINICacheClearTest extends PHPUnit\Framework\TestCase
         $this->assertTrue( sevenxValkeyINICache::validGeneration( reset( $values ) ) );
         $this->assertSame( 2, $this->redis->serializer, 'the connection gets its serializer back' );
     }
+
+    /**
+     * 1.0.2.15: when the generation can be neither read nor written (here: every SET fails and nothing is stored), the
+     * request works with a generation of its own ("x..."). Nothing is written or read in Valkey under it, and save()
+     * answers false so eZINI keeps its cache file instead.
+     */
+    public function testARequestOnlyGenerationWritesAndReadsNothingInValkey()
+    {
+        $_SERVER['REQUEST_TIME_FLOAT'] = '950.1';
+        $this->redis->failSet = true;
+        $host = $this->host( 'aaaaaaaaaaaaaaaa' );
+        $g = $host->generation();
+        $this->assertTrue( sevenxValkeyINICache::isRequestOnlyGeneration( $g ), $g );
+        $this->redis->calls = array();
+        $this->assertFalse( $host->save( '/var/cache/ini/site-0123456789abcdef0123456789abcdef.php', array( 'v' => 1 ) ) );
+        $this->assertNotContains( 'set', $this->redis->calls, 'no entry is written under a request-only generation' );
+        $this->assertSame( array( 'v' => 1 ), $host->load( '/var/cache/ini/site-0123456789abcdef0123456789abcdef.php' ), 'this request keeps its copy' );
+        $this->assertFalse( $host->load( '/var/cache/ini/menu-0123456789abcdef0123456789abcdef.php' ) );
+        $this->assertNotContains( 'get', $this->redis->calls, 'and reads nothing under it' );
+        $entries = array_filter( array_keys( $this->redis->data ), function ( $k ) { return strpos( $k, ':ini:g' ) !== false; } );
+        $this->assertSame( array(), array_values( $entries ) );
+    }
+
+    public function testOnlyAnXTokenIsARequestOnlyGeneration()
+    {
+        $this->assertTrue( sevenxValkeyINICache::isRequestOnlyGeneration( 'x' . sevenxValkeyINICache::newGeneration() ) );
+        $this->assertFalse( sevenxValkeyINICache::isRequestOnlyGeneration( sevenxValkeyINICache::newGeneration() ) );
+        $this->assertFalse( sevenxValkeyINICache::isRequestOnlyGeneration( '' ) );
+        $this->assertFalse( sevenxValkeyINICache::isRequestOnlyGeneration( null ) );
+    }
 }

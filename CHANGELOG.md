@@ -3,6 +3,15 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## Unreleased (next: 1.0.2.15)
+
+- Fixed: A request that cannot read its installation's INI generation (a timeout under load, a value it cannot
+  decode) works with a generation of its own ("x..."). It still wrote every INI array it compiled to Valkey and APCu
+  under that generation, with `IniTTL`, although no other request ever reads it: a full set of about 50 arrays, up to
+  200 KB each, per request. On 2026-12-12 one installation wrote 190 000 such keys (10 GB) in 90 minutes and filled
+  the shared cache, which then evicted everything else. Nothing is read or written under such a generation any more;
+  `save()` answers false, so eZINI keeps its own cache file for the next request.
+
 ## 1.0.2.14 (2026-12-09)
 
 Code review of the whole extension by ekked (pull request #1), merged with 1.0.2.13. The cache starts cold once

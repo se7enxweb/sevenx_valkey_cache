@@ -318,7 +318,8 @@ class sevenxValkeyINICache
             return $this->fingerprints;
         $apcuKey = 'svc-inifp:' . substr( hash( 'sha256', self::installationRoot() ), 0, 16 ) . ':g' . $generation;
         $value = null;
-        if ( $this->apcu )
+        $keep = $this->apcu && !self::isRequestOnlyGeneration( $generation );
+        if ( $keep )
         {
             $value = apcu_fetch( $apcuKey, $found );
             if ( !$found || !is_array( $value ) )
@@ -327,7 +328,7 @@ class sevenxValkeyINICache
         if ( $value === null )
         {
             $value = self::computeSettingsFingerprints( self::installationRoot() );
-            if ( $this->apcu )
+            if ( $keep )
                 @apcu_store( $apcuKey, $value, $this->iniTTL );
         }
         $this->fingerprintGeneration = $generation;
@@ -549,6 +550,18 @@ class sevenxValkeyINICache
         return is_string( $g ) && preg_match( '/^[a-z0-9]{13,32}$/', $g ) === 1 && !ctype_digit( $g );
     }
 
+    /**
+     * Whether a generation belongs to this request alone (pure): generation() makes one up ("x" and a new token) when
+     * the installation's generation cannot be read or written. No other request ever uses it, so nothing is read or
+     * kept under it in Valkey or APCu: 1.0.2.15. Before, every such request wrote each INI array it compiled (a full
+     * set, about 50 arrays of up to 200 KB) with IniTTL, never to be read again: one installation filled 10 GB of the
+     * shared cache in 90 minutes and pushed every other key out.
+     */
+    public static function isRequestOnlyGeneration( $generation )
+    {
+        return is_string( $generation ) && $generation !== '' && $generation[0] === 'x';
+    }
+
     /** Raises the generation: every node and process drops the copies it has (APCu, entries of the old generation). */
     private function bumpGeneration()
     {
@@ -581,6 +594,9 @@ class sevenxValkeyINICache
         $generation = $this->generation();
         if ( array_key_exists( $field, $this->localCache ) )
             return $this->localCache[$field];
+        // nothing is ever kept under a generation of this request alone: no round trip for it
+        if ( self::isRequestOnlyGeneration( $generation ) )
+            return false;
 
         if ( $this->apcu )
         {
@@ -623,6 +639,10 @@ class sevenxValkeyINICache
             $field = $this->iniField( $cachedFile );
             $generation = $this->generation();
             $this->localCache[$field] = $data;
+            // 1.0.2.15: kept for this request only; false lets eZINI write its cache file, which the next request can
+            // read while the generation stays unreadable, instead of compiling every INI file again
+            if ( self::isRequestOnlyGeneration( $generation ) )
+                return false;
             $result = $this->redis->set( $this->entryKey( $generation, $field ), $data, array( 'ex' => self::ttlWithJitter( $this->iniTTL, $this->iniJitter ) ) );
             if ( $this->apcu )
                 @apcu_store( $this->apcuKey( $generation, $field ), $data, self::ttlWithJitter( $this->iniTTL, $this->iniJitter ) );
