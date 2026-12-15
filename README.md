@@ -386,6 +386,13 @@ the fixed 3600 seconds. Kernels already patched need the new patch applied;
 The Exponential 6.0.15 kernel line carries the same logic in
 `kernel/private/classes/views/content/view.php`.
 
+## Upgrading to 1.0.2.15
+
+* Code update only: no setting, key or index format changes, the cache stays warm. On Exponential Velocity restart the
+  workers so they load the changed classes.
+* With a kernel that asks the static cache handler `needsCacheURLs()` (Exponential 6.0.15 from 2026-12-15 on), a
+  publish no longer works out the URL alias of every node it clears; with an older kernel nothing changes there.
+
 ## Upgrading to 1.0.2.14
 
 * **The cache starts cold once.** The key prefix of view caches and cache-blocks now carries the installation hash and

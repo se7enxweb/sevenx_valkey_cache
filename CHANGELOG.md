@@ -3,7 +3,16 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
-## Unreleased (next: 1.0.2.15)
+## 1.0.2.15 (2026-12-15)
+
+- Fixed: A content change purged its subtree and node indexes one by one, three round trips per index and siteaccess;
+  a forum post clears some hundred nodes and their paths, and over a remote Valkey its publish waited more than two
+  minutes. `sevenxValkeyCacheBlock::purgeIndexList()` purges them all in three pipelined round trips (take every index
+  with `RENAME`, read the taken ones, unlink their members and them); `generateNodeListCache()` uses it. A missing
+  index is nothing to purge; any other refused take (a read-only replica) is a failure, logged with every subtree and
+  node that was not purged.
+- Added: `sevenxValkeyCacheHandler::needsCacheURLs()` answers false: the handler stores no page by URL, so a kernel
+  that asks (Exponential 6.0.15 from 2026-12-15 on) skips the URL alias lookup of every node it clears.
 
 - Fixed: A request that cannot read its installation's INI generation (a timeout under load, a value it cannot
   decode) works with a generation of its own ("x..."). It still wrote every INI array it compiled to Valkey and APCu
