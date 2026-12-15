@@ -582,7 +582,20 @@ class InMemoryRedis
         $this->enter( 'exec', array() );
         $results = array();
         foreach ( $queue as $c )
-            $results[] = call_user_func_array( array( $this, $c[0] ), $c[1] );
+        {
+            // phpredis answers an error reply inside a pipeline with false in its slot; a lost connection still throws
+            try
+            {
+                $results[] = call_user_func_array( array( $this, $c[0] ), $c[1] );
+            }
+            catch ( RedisException $e )
+            {
+                if ( !preg_match( '/^(ERR|WRONGTYPE) /', $e->getMessage() ) )
+                    throw $e;
+                $this->lastError = $e->getMessage();
+                $results[] = false;
+            }
+        }
         return $results;
     }
 

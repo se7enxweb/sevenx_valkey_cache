@@ -211,4 +211,23 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
         $this->assertFalse( $block->get( 'long', false ) );
         $this->assertSame( 0, (int) $this->redis->exists( $index ) );
     }
+
+    public function testAListPurgeRemovesTheEntriesAndIndexesAndSkipsAMissingIndex()
+    {
+        $block = $this->block();
+        $block->put( 'sub', 'S', null, 4560 );
+        $block->put( 'node', 'N', null, 0, 4561 );
+        $block->put( 'kept', 'K', null, 4570, 4571 );
+
+        // 4569 has no index: RENAME answers "no such key" inside the pipeline, which is nothing to purge
+        $this->assertTrue( $block->purgeIndexList( array( 4560, 4569 ), array( 4561 ) ) );
+
+        $this->assertTrue( $block->isEnabled() );
+        $this->assertSame( 0, (int) $this->redis->exists( $block->cacheKeysToKey( 'sub' ) ) );
+        $this->assertSame( 0, (int) $this->redis->exists( $block->cacheKeysToKey( 'node' ) ) );
+        $this->assertSame( 0, (int) $this->redis->exists( $this->base . 'zidx:subtree:4560' ) );
+        $this->assertSame( 0, (int) $this->redis->exists( $this->base . 'zidx:node:4561' ) );
+        $this->assertSame( 'K', $block->get( 'kept', false ) );
+        $this->assertSame( array(), $this->redis->keys( $this->base . '*:purge:*' ), 'no taken index is left' );
+    }
 }

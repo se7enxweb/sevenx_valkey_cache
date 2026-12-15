@@ -112,12 +112,14 @@ class sevenxValkeyCacheHandlerTest extends PHPUnit\Framework\TestCase
     {
         $this->handler->paths = array( 62 => '/1/2/60/62/', 63 => '/1/2/60/63/' );
         $store = $this->getMockBuilder( 'sevenxValkeyCacheBlock' )->disableOriginalConstructor()
-            ->onlyMethods( array( 'isEnabled', 'purgeBySubTree', 'purgeByNode' ) )->getMock();
+            ->onlyMethods( array( 'isEnabled', 'purgeIndexList', 'purgeBySubTree', 'purgeByNode' ) )->getMock();
         $store->method( 'isEnabled' )->willReturn( true );
         $subTrees = array();
         $nodes = array();
-        $store->expects( $this->exactly( 4 ) )->method( 'purgeBySubTree' )->willReturnCallback( function ( $id ) use ( &$subTrees ) { $subTrees[] = $id; return true; } );
-        $store->expects( $this->exactly( 2 ) )->method( 'purgeByNode' )->willReturnCallback( function ( $id ) use ( &$nodes ) { $nodes[] = $id; return true; } );
+        // one batched purge of every index, not one round trip per subtree or node
+        $store->expects( $this->once() )->method( 'purgeIndexList' )->willReturnCallback( function ( $s, $n ) use ( &$subTrees, &$nodes ) { $subTrees = $s; $nodes = $n; return true; } );
+        $store->expects( $this->never() )->method( 'purgeBySubTree' );
+        $store->expects( $this->never() )->method( 'purgeByNode' );
         $this->handler->store = $store;
 
         $this->handler->generateNodeListCache( array( 62, 63, 62 ) );
@@ -172,8 +174,9 @@ class sevenxValkeyCacheHandlerTest extends PHPUnit\Framework\TestCase
         $this->handler->generateNodeListCache( array( 62 ) );
 
         $text = implode( "\n", $errors );
+        $this->assertStringContainsString( 'not purged: ', $text );
         foreach ( array( 'subtree 2', 'subtree 60', 'subtree 62', 'node 62' ) as $what )
-            $this->assertStringContainsString( 'not purged: ' . $what, $text );
+            $this->assertMatchesRegularExpression( '/not purged: (.*, )?' . $what . '(,|$)/m', $text );
         $this->assertStringNotContainsString( 'subtree 1', str_replace( 'subtree 1' . '0', '', $text ), 'the root is not purged' );
     }
 
@@ -189,6 +192,11 @@ class sevenxValkeyCacheHandlerTest extends PHPUnit\Framework\TestCase
 
         $this->handler->generateNodeListCache( array( 7 ) );
 
-        $this->assertStringContainsString( 'not purged: node 7', implode( "\n", $errors ) );
+        $this->assertMatchesRegularExpression( '/not purged: (.*, )?node 7(,|$)/m', implode( "\n", $errors ) );
+    }
+
+    public function testTheKernelNeedNotWorkOutURLsForThisHandler()
+    {
+        $this->assertFalse( $this->handler->needsCacheURLs(), 'no page is stored by URL' );
     }
 }

@@ -201,4 +201,55 @@ class sevenxValkeyCachePurgeTakeTest extends PHPUnit\Framework\TestCase
         $this->assertFalse( $block->purgeByNode( 9 ) );
         $this->assertFalse( $block->isEnabled() );
     }
+
+    public function testAListPurgeClearsEverySubtreeAndNodeInThreePipelines()
+    {
+        $redis = new InMemoryRedis();
+        $block = $this->block( $redis );
+        $block->put( 'sub60', 'A', 120, 60 );
+        $block->put( 'node62', 'B', 120, 0, 62 );
+        $block->put( 'both', 'C', 120, 2, 62 );
+        $block->put( 'other', 'D', 120, 70, 71 );
+        $redis->resetCalls();
+
+        $this->assertTrue( $block->purgeIndexList( array( 2, 60, 61 ), array( 62, 63 ) ) );
+
+        $this->assertCount( 3, $redis->callsTo( 'multi' ), 'take, read, remove: three round trips for every index' );
+        $this->assertFalse( $block->get( 'sub60', false ) );
+        $this->assertFalse( $block->get( 'node62', false ) );
+        $this->assertFalse( $block->get( 'both', false ) );
+        $this->assertSame( 'D', $block->get( 'other', false ) );
+        foreach ( $redis->keys() as $key )
+            $this->assertStringNotContainsString( ':purge:', $key, 'no taken index is left' );
+        $this->assertTrue( $block->isEnabled() );
+    }
+
+    public function testAListPurgeOfMissingIndexesIsNothingToPurge()
+    {
+        $redis = new InMemoryRedis();
+        $block = $this->block( $redis );
+
+        $this->assertTrue( $block->purgeIndexList( array( 5 ), array( 6 ) ) );
+
+        $this->assertTrue( $block->isEnabled() );
+        $this->assertSame( array(), $redis->callsTo( 'unlink' ) );
+        $this->assertNull( $redis->getLastError(), 'the error is cleared' );
+    }
+
+    public function testAListPurgeWhoseTakeIsRefusedIsAFailure()
+    {
+        $errors = array();
+        $redis = new InMemoryRedis();
+        $block = sevenxValkeyCacheBlock::forTests( $redis, array(
+            'clock' => function () use ( $redis ) { return $redis->now(); },
+            'logger' => function ( $m ) use ( &$errors ) { $errors[] = $m; },
+        ) );
+        $block->put( 'a', 'A', 120, 0, 9 );
+        $redis->softFailOnCommand( 'rename', 'READONLY You can\'t write against a read only replica.' );
+
+        $this->assertFalse( $block->purgeIndexList( array( 4 ), array( 9 ) ) );
+
+        $this->assertFalse( $block->isEnabled() );
+        $this->assertStringContainsString( 'not purged: subtree 4, node 9', end( $errors ) );
+    }
 }

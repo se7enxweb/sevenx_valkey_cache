@@ -800,6 +800,104 @@ class sevenxValkeyCacheBlock
     }
 
     /**
+     * Purges the subtree indexes of $subTreeIDs and the node indexes of $nodeIDs, in every siteaccess of the
+     * installation, in three pipelined round trips (take every index with RENAME, read the taken ones, unlink their
+     * members and them) instead of three round trips per index. A forum post clears some hundred nodes and their
+     * paths; one round trip per index and siteaccess made its publish wait more than two minutes. An index that
+     * cannot be taken (missing: nothing to purge; in a pipeline phpredis answers an error reply with false) is
+     * skipped. Same semantics as purgeIndex() otherwise. A purge that cannot be carried out is logged by every subtree
+     * and node it would have purged, and returns false.
+     */
+    public function purgeIndexList( array $subTreeIDs, array $nodeIDs )
+    {
+        $this->resetLocalCache();
+        $done = false;
+        if ( $this->enabled )
+        {
+            $done = $this->call( 'purge list', function () use ( $subTreeIDs, $nodeIDs ) {
+                $indexKeys = array();
+                foreach ( $this->installationPrefixes() as $prefix )
+                {
+                    foreach ( $subTreeIDs as $id )
+                        $indexKeys[] = $prefix . 'zidx:subtree:' . (int) $id;
+                    foreach ( $nodeIDs as $id )
+                        $indexKeys[] = $prefix . 'zidx:node:' . (int) $id;
+                }
+                $indexKeys = array_values( array_unique( $indexKeys ) );
+                if ( !$indexKeys )
+                    return true;
+                $mode = defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2;
+                $suffix = ':purge:' . bin2hex( random_bytes( 8 ) );
+
+                $pipe = $this->redis->multi( $mode );
+                foreach ( $indexKeys as $key )
+                    $pipe->rename( $key, $key . $suffix );
+                $renamed = $pipe->exec();
+                if ( !is_array( $renamed ) || count( $renamed ) !== count( $indexKeys ) )
+                    throw new RedisException( 'The pipeline did not complete' );
+                $taken = array();
+                foreach ( $indexKeys as $i => $key )
+                    if ( $renamed[$i] === true )
+                        $taken[] = $key . $suffix;
+                // a missing index answers "no such key": nothing to purge; any other error reply (a read-only
+                // replica, for one) is a failure, as in purgeIndex()
+                if ( count( $taken ) !== count( $indexKeys ) )
+                {
+                    $error = (string) $this->redis->getLastError();
+                    $this->redis->clearLastError();
+                    if ( $error !== '' && stripos( $error, 'no such key' ) === false )
+                        throw new RedisException( 'The indexes could not be taken: ' . $error );
+                }
+                if ( !$taken )
+                    return true;
+
+                $pipe = $this->redis->multi( $mode );
+                foreach ( $taken as $key )
+                    $pipe->zRangeByScore( $key, '-inf', '+inf' );
+                $lists = $pipe->exec();
+                $members = array();
+                foreach ( (array) $lists as $list )
+                    if ( is_array( $list ) )
+                        foreach ( $list as $member )
+                            $members[$member] = true;
+                $members = array_keys( $members );
+
+                $pipe = $this->redis->multi( $mode );
+                $commands = 0;
+                foreach ( array_chunk( $members, self::PURGE_BATCH ) as $batch )
+                {
+                    if ( $this->useLocalCache )
+                        foreach ( $batch as $key )
+                            unset( $this->localCache[$key] );
+                    $pipe->unlink( $batch );
+                    $commands++;
+                }
+                foreach ( array_chunk( $taken, self::PURGE_BATCH ) as $batch )
+                {
+                    $pipe->unlink( $batch );
+                    $commands++;
+                }
+                $results = $pipe->exec();
+                if ( !is_array( $results ) || count( $results ) !== $commands || in_array( false, $results, true ) )
+                    throw new RedisException( 'The pipeline did not complete' );
+
+                $this->releaseLocks( $this->takeHeldLocksOf( $members ) );
+                return true;
+            }, false );
+        }
+        if ( !$done )
+        {
+            $what = array();
+            foreach ( $subTreeIDs as $id )
+                $what[] = 'subtree ' . (int) $id;
+            foreach ( $nodeIDs as $id )
+                $what[] = 'node ' . (int) $id;
+            $this->logError( 'Valkey cache: not purged: ' . implode( ', ', $what ) );
+        }
+        return $done;
+    }
+
+    /**
      * Purges the entries an index lists, in the index of every siteaccess of the installation (1.0.2.7), and the
      * indexes. A purge that cannot be carried out, because the cache is off or the server fails, is logged by what
      * was not purged, and returns false.

@@ -68,13 +68,17 @@ class sevenxValkeyCacheHandler implements ezpStaticCache
         }
         unset( $subTreeIDs[1] );
 
+        // Every subtree index and every node index (the exact nodes that changed: view caches and cache blocks that
+        // use node_expiry) in one batched purge: a round trip per index made a forum post's publish exceed 120 s.
+        if ( method_exists( $cache, 'purgeIndexList' ) )
+        {
+            $cache->purgeIndexList( array_values( $subTreeIDs ), array_values( $nodeIDs ) );
+            return;
+        }
         foreach ( $subTreeIDs as $id )
         {
             $cache->purgeBySubTree( $id );
         }
-
-        // Purge by the exact nodes that changed. This covers view caches and
-        // cache blocks that use node_expiry.
         foreach ( $nodeIDs as $nodeID )
         {
             $cache->purgeByNode( $nodeID );
@@ -121,6 +125,17 @@ class sevenxValkeyCacheHandler implements ezpStaticCache
     public function cacheURL( $url, $nodeID = false, $skipExisting = false, $delay = true )
     {
         return true;
+    }
+
+    /**
+     * No page is stored by URL here (entries are purged by node and subtree in generateNodeListCache()), so the
+     * kernel need not work out the URL alias of every node it clears for cacheURL() (eZContentCacheManager).
+     *
+     * @return bool
+     */
+    public function needsCacheURLs()
+    {
+        return false;
     }
 
     public function removeURL( $url )
