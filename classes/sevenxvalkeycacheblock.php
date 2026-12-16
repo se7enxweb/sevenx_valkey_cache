@@ -1433,6 +1433,25 @@ class sevenxValkeyCacheBlock
      */
     public static function layerConnection()
     {
+        // the layer reads valkey.ini through eZINI: never while settings are being loaded (the INI cache keeps its
+        // own valkeycache.ini connection for that reason)
+        static $resolving = false;
+        if ( $resolving )
+            return null;
+        $resolving = true;
+        try
+        {
+            return self::openLayerConnection();
+        }
+        finally
+        {
+            $resolving = false;
+        }
+    }
+
+    /** @see layerConnection() */
+    private static function openLayerConnection()
+    {
         if ( !class_exists( 'sevenxValkeyConnection' ) || !class_exists( 'sevenxValkey' ) || !method_exists( 'sevenxValkey', 'usesConnectionLayer' )
              || !sevenxValkey::usesConnectionLayer() )
             return null;

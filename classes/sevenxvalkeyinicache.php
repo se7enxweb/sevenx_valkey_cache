@@ -133,15 +133,11 @@ class sevenxValkeyINICache
 
         try
         {
-            $this->redis = sevenxValkeyCacheBlock::layerConnection();
-            if ( $this->redis === null )
-            {
-                $this->redis = new Redis();
-                sevenxValkeyCacheBlock::connectTo( $this->redis, $host, $port, $settings['Persistent'] === 'enabled',
-                    sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 ),
-                    sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 ) );
-                $this->redis->select( $db );
-            }
+            $this->redis = new Redis();
+            sevenxValkeyCacheBlock::connectTo( $this->redis, $host, $port, $settings['Persistent'] === 'enabled',
+                sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 ),
+                sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 ) );
+            $this->redis->select( $db );
 
             if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
             {
