@@ -386,6 +386,35 @@ the fixed 3600 seconds. Kernels already patched need the new patch applied;
 The Exponential 6.0.15 kernel line carries the same logic in
 `kernel/private/classes/views/content/view.php`.
 
+## All caches in Valkey: serverless and multi-node (1.0.2.16)
+
+With Exponential 6.0.15 and sevenx_valkey 1.0.7 every cache can live in Valkey, while stored files (images, uploads)
+stay on the file storage (the DFS cluster, on S3 too). Instances then need no shared or writable cache directory:
+
+```ini
+# settings/override/file.ini.append.php
+[ClusteringSettings]
+FileHandler=expDispatchClusterFileHandler
+[DispatchClusteringSettings]
+CacheHandler=sevenxValkeyClusterFileHandler
+StorageHandler=eZDFSFileHandler
+
+# settings/override/site.ini.append.php
+[FileSettings]
+ExpiryStorage=sevenxValkeyExpiryStorage
+```
+
+The connection comes from `valkey.ini [ValkeySettings]` (sevenx_valkey: `Host` or `Mode=cluster` with `Seeds[]`,
+`TLS`, `Username`, `PasswordEnvVar`). Check it with `php extension/sevenx_valkey_cache/bin/php/ezvalkeycachecheck.php`
+and set the server's eviction policy to `volatile-lru`. Then clear all caches. Rollback: restore the previous
+`FileHandler`, empty `ExpiryStorage`, clear all caches.
+
+- Entries live `FileTTL` seconds (default 7 days); clearing all caches raises a generation number at once.
+- An instance that needs a file (compiled templates, user and class caches) gets a local copy below its var
+  directory, refreshed when the entry changes.
+- While one instance regenerates an expired entry, the others serve the expired one.
+- Valkey down: caches are kept on local files of each instance and the error is logged once per request.
+
 ## Upgrading to 1.0.2.15
 
 * Code update only: no setting, key or index format changes, the cache stays warm. On Exponential Velocity restart the

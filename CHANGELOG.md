@@ -3,6 +3,25 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## 1.0.2.16 (2026-12-16)
+
+- Added: `sevenxValkeyClusterFileHandler`, a cluster file handler for cache paths: every cache the kernel writes below
+  its cache directory is kept in Valkey, shared by every server or function instance, as the `CacheHandler` of the
+  kernel's `expDispatchClusterFileHandler` (Exponential 6.0.15). Entries are hashes with data, mtime, size and
+  datatype and a lifetime (`FileTTL`, 7 days); callers that include or read a file get a local copy that follows the
+  entry; a node's view cache clear and a wildcard in the last segment delete exactly their entries through directory
+  indexes; clearing all caches raises a generation number instead of scanning keys; while one instance regenerates an
+  expired entry the others serve the expired one; locks are `SET NX PX` with a token. Without Valkey it works on the
+  local files.
+- Added: `sevenxValkeyExpiryStorage` for `site.ini [FileSettings] ExpiryStorage`: the expiry timestamps in one hash
+  per site, raised atomically and never lowered, outside the cache generation.
+- Added: `bin/php/ezvalkeycachecheck.php`: writes, reads and deletes a test entry, reports version, mode, memory and
+  eviction policy, and warns about `allkeys-*` and `noeviction` (use `volatile-lru`).
+- Updated: requires `se7enxweb/sevenx_valkey` ~1.0.7, whose `sevenxValkeyConnection` (TLS, ACL user, password from the
+  environment, cluster mode) opens the connections of the new classes.
+
+Redmine #16915.
+
 ## 1.0.2.15 (2026-12-15)
 
 - Fixed: A content change purged its subtree and node indexes one by one, three round trips per index and siteaccess;

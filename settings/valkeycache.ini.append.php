@@ -41,6 +41,9 @@ DefaultTTL=3600
 # TTL in seconds for generation locks. If a generating process crashes the lock
 # will be released after this time.
 LockTTL=30
+# Lifetime in seconds of an entry of the cache cluster file handler
+# (sevenxValkeyClusterFileHandler, 1.0.2.16), renewed on every write.
+FileTTL=604800
 
 # How long, in milliseconds, a request waits for a cache entry that another request is generating before it
 # generates the entry itself, and the pause between two looks. Keep the wait short: requests that wait on each other
