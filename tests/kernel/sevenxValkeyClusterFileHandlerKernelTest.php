@@ -182,4 +182,18 @@ class sevenxValkeyClusterFileHandlerKernelTest extends ezpTestCase
             eZDebug::instance()->setHandleType( $previous );
         }
     }
+
+    public function testPurgeOldRemovesOnlyEarlierGenerations()
+    {
+        $handler = new sevenxValkeyClusterFileHandler();
+        $handler->fileStoreContents( $this->dir . '/old/1.cache', 'old' );
+        sevenxValkeyClusterFileHandler::clearAll();
+        $handler->fileStoreContents( $this->dir . '/new/1.cache', 'new' );
+        $this->assertGreaterThanOrEqual( 2, sevenxValkeyClusterFileHandler::purgeOldGenerations( true ), 'entry and index of the old generation' );
+        $removed = sevenxValkeyClusterFileHandler::purgeOldGenerations();
+        $this->assertGreaterThanOrEqual( 2, $removed );
+        $this->assertSame( 0, sevenxValkeyClusterFileHandler::purgeOldGenerations( true ) );
+        $this->emptyLocalDisk();
+        $this->assertSame( 'new', ( new sevenxValkeyClusterFileHandler( $this->dir . '/new/1.cache' ) )->fetchContents() );
+    }
 }
