@@ -415,6 +415,28 @@ and set the server's eviction policy to `volatile-lru`. Then clear all caches. R
 - While one instance regenerates an expired entry, the others serve the expired one.
 - Valkey down: caches are kept on local files of each instance and the error is logged once per request.
 
+## Cluster mode (1.0.2.17)
+
+ElastiCache Serverless for Valkey, Memorystore and self-run Valkey or Redis clusters:
+
+```ini
+# settings/override/valkey.ini.append.php
+[ValkeySettings]
+Mode=cluster
+Seeds[]
+Seeds[]=my-cache.serverless.euc1.cache.amazonaws.com:6379
+TLS=enabled
+Username=exponential
+PasswordEnvVar=VALKEY_PASSWORD
+```
+
+- The block cache keeps every key of one installation under one hash tag, so its multi-key commands stay in one slot.
+  One installation's block cache therefore lives on one shard; the cache cluster file handler
+  (`sevenxValkeyClusterFileHandler`) spreads its entries over all of them.
+- The INI cache reads its connection from `EXP_INI__valkey__ValkeySettings__...` environment variables (sevenx_valkey
+  1.0.8), because it runs while settings are being loaded.
+- `ezvalkeycacheclear.php` and `--purge-old` scan every primary.
+
 ## Upgrading to 1.0.2.15
 
 * Code update only: no setting, key or index format changes, the cache stays warm. On Exponential Velocity restart the

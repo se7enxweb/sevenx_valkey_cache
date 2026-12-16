@@ -79,6 +79,34 @@ class sevenxValkeyINICache
     /** @var string|null the generation $fingerprints was worked out in */
     private $fingerprintGeneration = null;
 
+    /**
+     * A connection of sevenx_valkey's connection layer for valkey.ini [ValkeySettings] given as environment variables
+     * (EXP_INI__valkey__ValkeySettings__Host / Seeds / Mode ..., Exponential 6.0.15), or null: without them the INI
+     * cache connects with valkeycache.ini as before. Every command of the INI cache touches one key, so it works in
+     * cluster mode as it is.
+     *
+     * @param array|null $environment name => value instead of the process environment (tests)
+     * @return Redis|RedisCluster|object|null
+     */
+    public static function environmentConnection( ?array $environment = null )
+    {
+        if ( !class_exists( 'sevenxValkeyConnection' ) || !method_exists( 'sevenxValkeyConnection', 'openWith' )
+             || !method_exists( 'eZINI', 'environmentSettings' ) )
+            return null;
+        $environment = $environment === null ? eZINI::environmentSettings() : eZINI::environmentSettings( $environment );
+        $values = isset( $environment['valkey.ini']['ValkeySettings'] ) ? $environment['valkey.ini']['ValkeySettings'] : array();
+        if ( !isset( $values['Host'] ) && !isset( $values['Seeds'] ) && !isset( $values['Mode'] ) )
+            return null;
+        $reader = function ( $section, $name, $default ) use ( $values ) {
+            return $section === 'ValkeySettings' && array_key_exists( $name, $values ) ? $values[$name] : $default;
+        };
+        $settings = sevenxValkeyConnection::parse( $reader, function ( $section, $name, $default ) { return $default; } );
+        $redis = sevenxValkeyConnection::openWith( $settings, 'write' );
+        if ( $redis === null )
+            throw new RuntimeException( 'cannot connect to ' . sevenxValkeyConnection::address( $settings ) );
+        return $redis;
+    }
+
     public static function instance()
     {
         if ( !isset( self::$instance ) )
@@ -133,11 +161,17 @@ class sevenxValkeyINICache
 
         try
         {
+            // #16915: the connection layer from EXP_INI__valkey__ValkeySettings__... environment variables (cluster
+            // mode, TLS, ACL user); eZINI cannot be asked here, settings are being loaded
+            $this->redis = self::environmentConnection();
+            if ( $this->redis === null )
+            {
             $this->redis = new Redis();
             sevenxValkeyCacheBlock::connectTo( $this->redis, $host, $port, $settings['Persistent'] === 'enabled',
                 sevenxValkeyCacheBlock::timeoutSetting( $settings['ConnectTimeout'], 1.0 ),
                 sevenxValkeyCacheBlock::timeoutSetting( $settings['ReadTimeout'], 2.0 ) );
             $this->redis->select( $db );
+            }
 
             if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
             {

@@ -215,9 +215,13 @@ class sevenxValkeyCacheBlock
      */
     private function openConnection()
     {
-        $redis = new Redis();
-        self::connectTo( $redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
-        $redis->select( $this->db );
+        $redis = self::layerConnection();
+        if ( $redis === null )
+        {
+            $redis = new Redis();
+            self::connectTo( $redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
+            $redis->select( $this->db );
+        }
 
         $serializer = Redis::SERIALIZER_NONE;
         if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
@@ -231,6 +235,10 @@ class sevenxValkeyCacheBlock
         $redis->setOption( Redis::OPT_SERIALIZER, $serializer );
         // entries are kept apart by serializer: a process with the other one cannot read them
         $this->serializerMarker = self::serializerMarker( $serializer );
+        // cluster mode: every key of the installation carries one hash tag, so the multi-key commands (lock and entry,
+        // index RENAME, batched UNLINK, the scripts) stay in one slot
+        if ( self::isCluster( $redis ) )
+            $this->prefix = self::clusterPrefix( $this->prefix );
         $this->prefix .= $this->serializerMarker . ':';
         return $redis;
     }
@@ -247,6 +255,21 @@ class sevenxValkeyCacheBlock
         if ( $this->reader !== null )
             return $this->reader;
         $this->reader = $this->redis;
+        // the connection layer's read replica (valkey.ini [ValkeySettings] ReadHost)
+        if ( class_exists( 'sevenxValkey' ) && method_exists( 'sevenxValkey', 'usesConnectionLayer' ) && sevenxValkey::usesConnectionLayer() )
+        {
+            $settings = sevenxValkeyConnection::settings();
+            if ( $settings['read_host'] !== '' && $this->redis !== null )
+            {
+                $r = sevenxValkeyConnection::open( 'read' );
+                if ( $r !== null )
+                {
+                    $r->setOption( Redis::OPT_SERIALIZER, $this->redis->getOption( Redis::OPT_SERIALIZER ) );
+                    $this->reader = $r;
+                }
+            }
+            return $this->reader;
+        }
         if ( $this->readHost === '' || ( $this->readHost === $this->host && $this->readPort === $this->port ) )
             return $this->reader;
         try
@@ -416,7 +439,7 @@ class sevenxValkeyCacheBlock
     {
         if ( empty( $locks ) )
             return;
-        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        $pipe = $this->redis->multi( $this->batchMode() );
         foreach ( $locks as $lockKey => $token )
             $pipe->eval( self::SCRIPT_COMPARE_AND_DELETE, array( $lockKey, $token ), 1 );
         $results = $pipe->exec();
@@ -475,7 +498,8 @@ class sevenxValkeyCacheBlock
             $version = '';
             try
             {
-                $info = $this->redis->info( 'server' );
+                // a cluster answers INFO per node: ask the node of the installation's slot (any key of the prefix)
+                $info = self::isCluster( $this->redis ) ? $this->redis->info( $this->prefix . 'probe', 'server' ) : $this->redis->info( 'server' );
                 if ( is_array( $info ) && isset( $info['redis_version'] ) )
                     $version = (string) $info['redis_version'];
             }
@@ -671,8 +695,7 @@ class sevenxValkeyCacheBlock
             $expireGt = $indexes ? $this->supportsExpireGt() : false;
             $now = $this->now();
 
-            // 2 is the value of Redis::PIPELINE; the literal keeps this callable where the redis extension is absent (tests)
-            $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+            $pipe = $this->redis->multi( $this->batchMode() );
 
             // positions in the results of the commands whose false means an error reply
             $checked = array();
@@ -826,7 +849,7 @@ class sevenxValkeyCacheBlock
                 $indexKeys = array_values( array_unique( $indexKeys ) );
                 if ( !$indexKeys )
                     return true;
-                $mode = defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2;
+                $mode = $this->batchMode();
                 $suffix = ':purge:' . bin2hex( random_bytes( 8 ) );
 
                 $pipe = $this->redis->multi( $mode );
@@ -958,7 +981,7 @@ class sevenxValkeyCacheBlock
         if ( !is_array( $members ) )
             $members = array();
 
-        $pipe = $this->redis->multi( defined( 'Redis::PIPELINE' ) ? Redis::PIPELINE : 2 );
+        $pipe = $this->redis->multi( $this->batchMode() );
         $commands = 0;
         foreach ( array_chunk( $members, self::PURGE_BATCH ) as $batch )
         {
@@ -1233,11 +1256,26 @@ class sevenxValkeyCacheBlock
     public static function deleteKeys( $redis, $prefix, array $keep = array() )
     {
         $deleted = 0;
+        if ( self::isCluster( $redis ) )
+        {
+            // the installation's keys share one slot: scan the primaries for the tagged prefix
+            $prefix = self::clusterPrefix( $prefix );
+            foreach ( $redis->_masters() as $node )
+                $deleted += self::deleteKeysOn( $redis, $prefix, $keep, $node );
+            return $deleted;
+        }
+        return self::deleteKeysOn( $redis, $prefix, $keep, null );
+    }
+
+    /** deleteKeys() on one server, or on one node of a cluster */
+    private static function deleteKeysOn( $redis, $prefix, array $keep, $node )
+    {
+        $deleted = 0;
         $iterator = null;
-        $pattern = str_replace( array( '\\', '*', '?', '[' ), array( '\\\\', '\\*', '\\?', '\\[' ), $prefix ) . '*';
+        $pattern = str_replace( array( '\\', '*', '?', '[', '{', '}' ), array( '\\\\', '\\*', '\\?', '\\[', '{', '}' ), $prefix ) . '*';
         do
         {
-            $keys = $redis->scan( $iterator, $pattern, 1000 );
+            $keys = $node === null ? $redis->scan( $iterator, $pattern, 1000 ) : $redis->scan( $iterator, $node, $pattern, 1000 );
             if ( !is_array( $keys ) || empty( $keys ) )
                 continue;
             $delete = array();
@@ -1400,6 +1438,81 @@ class sevenxValkeyCacheBlock
                 return $value;
         }
         return $default;
+    }
+
+    /** @return bool whether a connection is a cluster connection (RedisCluster) */
+    public static function isCluster( $redis )
+    {
+        return class_exists( 'RedisCluster', false ) && $redis instanceof RedisCluster;
+    }
+
+    /**
+     * The key prefix of cluster mode (pure): the installation part as one hash tag, "sevenx_valkey_cache:abc:" becomes
+     * "{sevenx_valkey_cache:abc}:". A prefix that already starts with a tag is kept.
+     *
+     * @param string $prefix
+     * @return string
+     */
+    public static function clusterPrefix( $prefix )
+    {
+        $prefix = (string) $prefix;
+        if ( $prefix === '' || $prefix[0] === '{' )
+            return $prefix;
+        return '{' . rtrim( $prefix, ':' ) . '}:';
+    }
+
+    /**
+     * How several commands go out together: a pipeline on one server; on a cluster a MULTI transaction, which php-redis
+     * sends to the node of the (single) slot of the installation's keys.
+     *
+     * @return int
+     */
+    private function batchMode()
+    {
+        // the values of Redis::MULTI (1) and Redis::PIPELINE (2), written as literals: naming a constant of Redis is an
+        // Error where the redis extension is absent (the kernel-free tests)
+        return self::isCluster( $this->redis ) ? 1 : 2;
+    }
+
+    /**
+     * A connection from sevenx_valkey's connection layer (TLS, ACL user, password from the environment) when
+     * valkey.ini [ValkeySettings] configures it (Host, Seeds or Mode), else null and the caller connects as before with
+     * the keys of valkeycache.ini. Cluster mode gives null too: the block and INI caches use multi-key commands and
+     * pipelines that one slot cannot hold; in cluster mode the caches go through sevenxValkeyClusterFileHandler, which
+     * keeps every command on one key. Redmine #16915.
+     *
+     * @return Redis|object|null
+     * @throws RuntimeException when the layer is configured but cannot connect
+     */
+    public static function layerConnection()
+    {
+        // the layer reads valkey.ini through eZINI: never while settings are being loaded (the INI cache keeps its
+        // own valkeycache.ini connection for that reason)
+        static $resolving = false;
+        if ( $resolving )
+            return null;
+        $resolving = true;
+        try
+        {
+            return self::openLayerConnection();
+        }
+        finally
+        {
+            $resolving = false;
+        }
+    }
+
+    /** @see layerConnection() */
+    private static function openLayerConnection()
+    {
+        if ( !class_exists( 'sevenxValkeyConnection' ) || !class_exists( 'sevenxValkey' ) || !method_exists( 'sevenxValkey', 'usesConnectionLayer' )
+             || !sevenxValkey::usesConnectionLayer() )
+            return null;
+        $settings = sevenxValkeyConnection::settings();
+        $redis = sevenxValkeyConnection::open( 'write' );
+        if ( $redis === null )
+            throw new RuntimeException( 'cannot connect to ' . sevenxValkeyConnection::address( $settings ) );
+        return $redis;
     }
 
     /**

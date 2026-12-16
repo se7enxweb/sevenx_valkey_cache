@@ -32,13 +32,14 @@ $script = eZScript::instance(
 $script->startup();
 
 $options = $script->getOptions(
-    "[skip-ezcache][skip-valkey][skip-autoload][all-installations][dry-run]",
+    "[skip-ezcache][skip-valkey][skip-autoload][all-installations][purge-old][dry-run]",
     "",
     array(
         'skip-ezcache' => 'Do not clear eZ file/content/view/template/INI caches',
         'skip-valkey'  => 'Do not flush Redis/Valkey keys',
         'skip-autoload' => 'Do not regenerate extension autoloads',
         'all-installations' => 'Flush every key under KeyPrefix, also those of other installations on the same server',
+        'purge-old'    => 'Only remove the entries of earlier cache generations of the cluster file handler (sevenxValkeyClusterFileHandler) and stop',
         'dry-run'      => 'Show what would be done without deleting anything'
     )
 );
@@ -58,6 +59,21 @@ $siteAccessInfo = sevenxValkeyCacheClear::collectSiteAccesses(
 if ( $dryRun )
 {
     $cli->output( "*** DRY RUN: no changes will be made ***" );
+}
+
+// --purge-old: only the unreachable entries of earlier generations of the cache cluster file handler
+if ( $options['purge-old'] )
+{
+    if ( !class_exists( 'sevenxValkeyClusterFileHandler' ) )
+        require_once __DIR__ . '/../../classes/sevenxvalkeyclusterfilehandler.php';
+    $removed = sevenxValkeyClusterFileHandler::purgeOldGenerations( $dryRun );
+    if ( $removed === false )
+    {
+        $cli->error( 'Valkey cannot be reached; nothing removed.' );
+        $script->shutdown( 1 );
+    }
+    $cli->output( ( $dryRun ? 'Would remove ' : 'Removed ' ) . $removed . ' key(s) of earlier cache generations.' );
+    $script->shutdown( 0 );
 }
 
 // 1. Clear all eZ file/content/view/template/INI caches.

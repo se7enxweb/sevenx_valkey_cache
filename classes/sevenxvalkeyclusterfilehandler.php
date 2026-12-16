@@ -198,6 +198,57 @@ class sevenxValkeyClusterFileHandler extends eZFSFileHandler
         }
     }
 
+    /**
+     * Removes the entries, indexes and locks of every generation before the current one (they are unreachable since
+     * the clear that raised the generation and would otherwise run out by their lifetime). Scans the key space, so it
+     * runs from the command line (ezvalkeycacheclear.php --purge-old), on every primary in cluster mode.
+     *
+     * @param bool $dryRun count only
+     * @return int|false the number of keys removed (or found), false without Valkey
+     */
+    public static function purgeOldGenerations( $dryRun = false )
+    {
+        $redis = self::redis();
+        if ( !$redis )
+            return false;
+        $s = self::state();
+        $current = (int)$s['generation'];
+        $pattern = $s['prefix'] . '*';
+        $count = 0;
+        $nodes = $redis instanceof RedisCluster ? $redis->_masters() : array( null );
+        try
+        {
+            foreach ( $nodes as $node )
+            {
+                $cursor = null;
+                do
+                {
+                    $keys = $node === null ? $redis->scan( $cursor, $pattern, 1000 ) : $redis->scan( $cursor, $node, $pattern, 1000 );
+                    $old = array();
+                    foreach ( (array)$keys as $key )
+                    {
+                        $rest = substr( $key, strlen( $s['prefix'] ) );
+                        if ( preg_match( '/^(\d+):[fld]:/', $rest, $m ) && (int)$m[1] < $current )
+                            $old[] = $key;
+                    }
+                    $count += count( $old );
+                    if ( !$dryRun )
+                    {
+                        foreach ( $old as $key )
+                            $redis->unlink( $key );
+                    }
+                }
+                while ( $cursor );
+            }
+        }
+        catch ( Exception $e )
+        {
+            self::down( $e );
+            return false;
+        }
+        return $count;
+    }
+
     // ---- the store ----
 
     /**

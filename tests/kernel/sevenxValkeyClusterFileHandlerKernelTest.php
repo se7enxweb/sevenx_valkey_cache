@@ -21,10 +21,19 @@ class sevenxValkeyClusterFileHandlerKernelTest extends ezpTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        if ( !getenv( 'VALKEY_TEST_HOST' ) || !extension_loaded( 'redis' ) || !class_exists( 'sevenxValkeyConnection' ) )
-            $this->markTestSkipped( 'Needs VALKEY_TEST_HOST, the redis extension and sevenx_valkey 1.0.7' );
-        ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Host', getenv( 'VALKEY_TEST_HOST' ) );
-        ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Port', getenv( 'VALKEY_TEST_PORT' ) ?: '6379' );
+        $seeds = getenv( 'VALKEY_TEST_CLUSTER_SEEDS' );
+        if ( ( !getenv( 'VALKEY_TEST_HOST' ) && !$seeds ) || !extension_loaded( 'redis' ) || !class_exists( 'sevenxValkeyConnection' ) )
+            $this->markTestSkipped( 'Needs VALKEY_TEST_HOST (or VALKEY_TEST_CLUSTER_SEEDS), the redis extension and sevenx_valkey 1.0.7' );
+        if ( $seeds )
+        {
+            ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Mode', 'cluster' );
+            ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Seeds', explode( ',', $seeds ) );
+        }
+        else
+        {
+            ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Host', getenv( 'VALKEY_TEST_HOST' ) );
+            ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Port', getenv( 'VALKEY_TEST_PORT' ) ?: '6379' );
+        }
         if ( getenv( 'VALKEY_TEST_USER' ) )
             ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Username', getenv( 'VALKEY_TEST_USER' ) );
         if ( getenv( 'VALKEY_TEST_PASSWORD' ) )
@@ -166,6 +175,8 @@ class sevenxValkeyClusterFileHandlerKernelTest extends ezpTestCase
     {
         ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Host', '127.0.0.1' );
         ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Port', '1' );
+        ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Mode', 'single' );
+        ezpINIHelper::setINISetting( 'valkey.ini', 'ValkeySettings', 'Seeds', array() );
         sevenxValkeyConnection::reset();
         sevenxValkeyClusterFileHandler::resetState();
         $previous = eZDebug::instance()->setHandleType( eZDebug::HANDLE_NONE );
@@ -181,5 +192,19 @@ class sevenxValkeyClusterFileHandlerKernelTest extends ezpTestCase
         {
             eZDebug::instance()->setHandleType( $previous );
         }
+    }
+
+    public function testPurgeOldRemovesOnlyEarlierGenerations()
+    {
+        $handler = new sevenxValkeyClusterFileHandler();
+        $handler->fileStoreContents( $this->dir . '/old/1.cache', 'old' );
+        sevenxValkeyClusterFileHandler::clearAll();
+        $handler->fileStoreContents( $this->dir . '/new/1.cache', 'new' );
+        $this->assertGreaterThanOrEqual( 2, sevenxValkeyClusterFileHandler::purgeOldGenerations( true ), 'entry and index of the old generation' );
+        $removed = sevenxValkeyClusterFileHandler::purgeOldGenerations();
+        $this->assertGreaterThanOrEqual( 2, $removed );
+        $this->assertSame( 0, sevenxValkeyClusterFileHandler::purgeOldGenerations( true ) );
+        $this->emptyLocalDisk();
+        $this->assertSame( 'new', ( new sevenxValkeyClusterFileHandler( $this->dir . '/new/1.cache' ) )->fetchContents() );
     }
 }
