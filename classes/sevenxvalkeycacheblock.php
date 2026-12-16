@@ -215,9 +215,13 @@ class sevenxValkeyCacheBlock
      */
     private function openConnection()
     {
-        $redis = new Redis();
-        self::connectTo( $redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
-        $redis->select( $this->db );
+        $redis = self::layerConnection();
+        if ( $redis === null )
+        {
+            $redis = new Redis();
+            self::connectTo( $redis, $this->host, $this->port, $this->persistent, $this->connectTimeout, $this->readTimeout );
+            $redis->select( $this->db );
+        }
 
         $serializer = Redis::SERIALIZER_NONE;
         if ( defined( 'Redis::SERIALIZER_IGBINARY' ) && function_exists( 'igbinary_serialize' ) )
@@ -247,6 +251,21 @@ class sevenxValkeyCacheBlock
         if ( $this->reader !== null )
             return $this->reader;
         $this->reader = $this->redis;
+        // the connection layer's read replica (valkey.ini [ValkeySettings] ReadHost)
+        if ( class_exists( 'sevenxValkey' ) && method_exists( 'sevenxValkey', 'usesConnectionLayer' ) && sevenxValkey::usesConnectionLayer() )
+        {
+            $settings = sevenxValkeyConnection::settings();
+            if ( $settings['read_host'] !== '' && $this->redis !== null )
+            {
+                $r = sevenxValkeyConnection::open( 'read' );
+                if ( $r !== null )
+                {
+                    $r->setOption( Redis::OPT_SERIALIZER, $this->redis->getOption( Redis::OPT_SERIALIZER ) );
+                    $this->reader = $r;
+                }
+            }
+            return $this->reader;
+        }
         if ( $this->readHost === '' || ( $this->readHost === $this->host && $this->readPort === $this->port ) )
             return $this->reader;
         try
@@ -1400,6 +1419,30 @@ class sevenxValkeyCacheBlock
                 return $value;
         }
         return $default;
+    }
+
+    /**
+     * A connection from sevenx_valkey's connection layer (TLS, ACL user, password from the environment) when
+     * valkey.ini [ValkeySettings] configures it (Host, Seeds or Mode), else null and the caller connects as before with
+     * the keys of valkeycache.ini. Cluster mode gives null too: the block and INI caches use multi-key commands and
+     * pipelines that one slot cannot hold; in cluster mode the caches go through sevenxValkeyClusterFileHandler, which
+     * keeps every command on one key. Redmine #16915.
+     *
+     * @return Redis|object|null
+     * @throws RuntimeException when the layer is configured but cannot connect
+     */
+    public static function layerConnection()
+    {
+        if ( !class_exists( 'sevenxValkeyConnection' ) || !class_exists( 'sevenxValkey' ) || !method_exists( 'sevenxValkey', 'usesConnectionLayer' )
+             || !sevenxValkey::usesConnectionLayer() )
+            return null;
+        $settings = sevenxValkeyConnection::settings();
+        if ( $settings['mode'] === 'cluster' )
+            throw new RuntimeException( 'cluster mode: the block and INI caches are off, every cache goes through sevenxValkeyClusterFileHandler' );
+        $redis = sevenxValkeyConnection::open( 'write' );
+        if ( $redis === null )
+            throw new RuntimeException( 'cannot connect to ' . sevenxValkeyConnection::address( $settings ) );
+        return $redis;
     }
 
     /**
