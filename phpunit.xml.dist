@@ -5,6 +5,8 @@
     <testsuites>
         <testsuite name="sevenx_valkey_cache">
             <directory>tests</directory>
+            <!-- needs an Exponential installation: run with the kernel's PHPUnit (see the file) -->
+            <exclude>tests/kernel</exclude>
         </testsuite>
     </testsuites>
 </phpunit>
