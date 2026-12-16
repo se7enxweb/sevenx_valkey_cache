@@ -21,6 +21,25 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
 
     protected function setUp(): void
     {
+        // cluster mode (1.0.2.17): VALKEY_TEST_CLUSTER_SEEDS=host:port,host:port,... and optional VALKEY_TEST_USER /
+        // VALKEY_TEST_PASSWORD; every key of the run carries one hash tag, as the block cache's keys do on a cluster
+        $seeds = getenv( 'VALKEY_TEST_CLUSTER_SEEDS' );
+        if ( $seeds )
+        {
+            if ( !class_exists( 'RedisCluster' ) )
+                $this->markTestSkipped( 'needs the PHP redis extension with RedisCluster' );
+            $auth = getenv( 'VALKEY_TEST_PASSWORD' ) ? ( getenv( 'VALKEY_TEST_USER' ) ? array( getenv( 'VALKEY_TEST_USER' ), getenv( 'VALKEY_TEST_PASSWORD' ) ) : getenv( 'VALKEY_TEST_PASSWORD' ) ) : null;
+            try
+            {
+                $this->redis = new RedisCluster( null, explode( ',', $seeds ), 2.0, 2.0, false, $auth );
+            }
+            catch ( Exception $e )
+            {
+                $this->markTestSkipped( 'the Valkey cluster at ' . $seeds . ' does not answer: ' . $e->getMessage() );
+            }
+            $this->base = sevenxValkeyCacheBlock::clusterPrefix( 'svc-test-' . bin2hex( random_bytes( 6 ) ) . ':' );
+            return;
+        }
         $host = getenv( 'VALKEY_TEST_HOST' );
         if ( !$host || !extension_loaded( 'redis' ) || !class_exists( 'Redis' ) )
             $this->markTestSkipped( 'needs VALKEY_TEST_HOST and the PHP redis extension' );
@@ -153,19 +172,24 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
         $key = $this->base . 'ttl';
         $this->redis->setEx( $key, 100, '1' );
 
-        $res = $this->redis->rawCommand( 'EXPIRE', $key, 1000, 'GT' );
+        $cluster = sevenxValkeyCacheBlock::isCluster( $this->redis );
+        $raw = function ( ...$args ) use ( $cluster, $key ) {
+            // a cluster sends a raw command to the node of a key, named first
+            return $cluster ? $this->redis->rawCommand( $key, ...$args ) : $this->redis->rawCommand( ...$args );
+        };
+        $res = $raw( 'EXPIRE', $key, 1000, 'GT' );
         if ( $res === false )
             $this->markTestSkipped( 'the server does not support EXPIRE ... GT' );
         $this->assertSame( 1, (int) $res );
         $this->assertGreaterThan( 100, $this->redis->ttl( $key ) );
 
-        $this->assertSame( 0, (int) $this->redis->rawCommand( 'EXPIRE', $key, 50, 'GT' ) );
+        $this->assertSame( 0, (int) $raw( 'EXPIRE', $key, 50, 'GT' ) );
         $this->assertGreaterThan( 100, $this->redis->ttl( $key ) );
     }
 
     public function testAShortEntryAfterALongOneKeepsTheIndexAliveWithExpireGt()
     {
-        $info = $this->redis->info( 'server' );
+        $info = sevenxValkeyCacheBlock::isCluster( $this->redis ) ? $this->redis->info( $this->base . 'probe', 'server' ) : $this->redis->info( 'server' );
         if ( !sevenxValkeyCacheBlock::versionSupportsExpireGt( isset( $info['redis_version'] ) ? $info['redis_version'] : '', phpversion( 'redis' ) ) )
             $this->markTestSkipped( 'the server does not support EXPIRE ... GT' );
         $this->shortAfterLong( $this->block() );
@@ -174,6 +198,8 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
     public function testAShortEntryAfterALongOneKeepsTheIndexAliveWithTheLuaFallback()
     {
         // the instance takes the server for an old one when INFO tells no version
+        if ( sevenxValkeyCacheBlock::isCluster( $this->redis ) )
+            $this->markTestSkipped( 'the stand-in hides RedisCluster from the instance; the Lua fallback runs on one server' );
         $redis = $this->redis;
         $old = new class( $redis ) {
             private $r;
@@ -228,6 +254,9 @@ class sevenxValkeyCacheIntegrationTest extends PHPUnit\Framework\TestCase
         $this->assertSame( 0, (int) $this->redis->exists( $this->base . 'zidx:subtree:4560' ) );
         $this->assertSame( 0, (int) $this->redis->exists( $this->base . 'zidx:node:4561' ) );
         $this->assertSame( 'K', $block->get( 'kept', false ) );
-        $this->assertSame( array(), $this->redis->keys( $this->base . '*:purge:*' ), 'no taken index is left' );
+        $left = sevenxValkeyCacheBlock::isCluster( $this->redis )
+            ? $this->redis->rawCommand( $this->base . 'probe', 'KEYS', $this->base . '*:purge:*' )
+            : $this->redis->keys( $this->base . '*:purge:*' );
+        $this->assertSame( array(), $left, 'no taken index is left' );
     }
 }

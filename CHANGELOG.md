@@ -3,6 +3,25 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## 1.0.2.17 (2026-12-16)
+
+- Added: cluster mode for the block cache and the INI cache (Valkey or Redis Cluster, ElastiCache Serverless). With
+  valkey.ini [ValkeySettings] Mode=cluster the block cache connects through sevenx_valkey's connection layer and keeps
+  every key of an installation under one hash tag (`{<KeyPrefix>:<installation hash>}:...`), so its multi-key commands
+  (lock and entry, the index RENAME on purge, batched UNLINK, the scripts) stay in one slot; batches go as MULTI
+  transactions instead of pipelines, which RedisCluster has not; clears scan every primary. The INI cache connects from
+  `EXP_INI__valkey__ValkeySettings__...` environment variables (needs sevenx_valkey 1.0.8); its commands touch one key
+  each. Trade-off: in cluster mode one installation's block cache lives on one shard.
+- Added: `ezvalkeycacheclear.php --purge-old` removes the entries of earlier generations of the cache cluster file
+  handler at once (on every primary in cluster mode); `--dry-run` counts them.
+- Updated: with the connection layer configured (Host, Seeds or Mode) the block cache and its read replica connect
+  through it (TLS, ACL user, password from the environment); without it they connect as before.
+- Fixed: the INI cache never reads valkey.ini through eZINI while settings are being loaded (that recursed).
+
+Tested against a three-node Valkey 8 cluster with an ACL user: the block cache integration test (9 of 10; the Lua
+fallback stand-in runs on one server only), the cluster file handler (10/10) and the cluster mode test (2/2).
+Redmine #16915.
+
 ## 1.0.2.16 (2026-12-16)
 
 - Added: `sevenxValkeyClusterFileHandler`, a cluster file handler for cache paths: every cache the kernel writes below
