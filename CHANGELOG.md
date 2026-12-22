@@ -3,6 +3,16 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## 1.0.2.18 (2026-12-22)
+
+- Fixed: the cluster file handler (sevenxValkeyClusterFileHandler) and the expiry store (sevenxValkeyExpiryStorage)
+  keep one namespace per installation. With `InstallationHash=auto` the hash took the site name, the installation
+  root and the database host, so each siteaccess with a site name of its own (and each document root, and each node
+  reaching the database by another address) had caches and expiry timestamps of its own: a publish or cache clear in
+  the administration did not expire the cache-blocks and view caches of the front siteaccesses. The new setting
+  `FileHandlerHash` (default auto: a fixed `InstallationHash` when set, else the hash of the database name and the var
+  directory) names it. The block cache, the view cache and the INI cache keep their prefixes.
+
 ## 1.0.2.17 (2026-12-16)
 
 - Added: cluster mode for the block cache and the INI cache (Valkey or Redis Cluster, ElastiCache Serverless). With

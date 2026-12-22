@@ -410,6 +410,10 @@ and set the server's eviction policy to `volatile-lru`. Then clear all caches. R
 `FileHandler`, empty `ExpiryStorage`, clear all caches.
 
 - Entries live `FileTTL` seconds (default 7 days); clearing all caches raises a generation number at once.
+- One namespace per installation (1.0.2.18): the entries and the expiry timestamps are keyed by `FileHandlerHash`
+  (auto: a fixed `InstallationHash`, else the database name and the var directory), so every siteaccess, host and
+  node reads and invalidates the same entries. Before, `InstallationHash=auto` gave each siteaccess with a site name
+  of its own a namespace of its own, and a publish in the administration did not expire the front's caches.
 - An instance that needs a file (compiled templates, user and class caches) gets a local copy below its var
   directory, refreshed when the entry changes.
 - While one instance regenerates an expired entry, the others serve the expired one.
