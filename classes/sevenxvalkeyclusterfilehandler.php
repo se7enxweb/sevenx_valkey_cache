@@ -93,16 +93,13 @@ class sevenxValkeyClusterFileHandler extends eZFSFileHandler
         $get = function ( $name, $default ) use ( $ini ) {
             return $ini->hasVariable( 'ValkeyCacheSettings', $name ) ? $ini->variable( 'ValkeyCacheSettings', $name ) : $default;
         };
-        $hash = trim( (string)$get( 'InstallationHash', 'auto' ) );
-        if ( $hash === 'auto' )
-        {
-            $site = eZINI::instance();
-            $db = function ( $name ) use ( $site ) {
-                return $site->hasVariable( 'DatabaseSettings', $name ) ? (string)$site->variable( 'DatabaseSettings', $name ) : '';
-            };
-            $hash = sevenxValkeyCacheBlock::installationHash( $db( 'Server' ), $db( 'Port' ), $db( 'Database' ),
-                                                              $site->variable( 'SiteSettings', 'SiteName' ), eZSys::rootDir() );
-        }
+        $site = eZINI::instance();
+        $hash = self::fileHandlerHash(
+            (string)$get( 'FileHandlerHash', 'auto' ),
+            (string)$get( 'InstallationHash', 'auto' ),
+            $site->hasVariable( 'DatabaseSettings', 'Database' ) ? (string)$site->variable( 'DatabaseSettings', 'Database' ) : '',
+            $site->hasVariable( 'FileSettings', 'VarDir' ) ? (string)$site->variable( 'FileSettings', 'VarDir' ) : ''
+        );
         $prefix = sevenxValkeyCacheBlock::keyPrefix( (string)$get( 'KeyPrefix', 'sevenx_valkey_cache:' ), $hash ) . 'fh:';
         $state = array(
             'prefix' => $prefix,
@@ -132,6 +129,31 @@ class sevenxValkeyClusterFileHandler extends eZFSFileHandler
         }
         self::$state = $state;
         return $state;
+    }
+
+    /**
+     * The hash of the file handler's keys and of the expiry store (pure). The caches and expiry timestamps of a cluster
+     * file handler belong to the installation, as its var directory does: every siteaccess, every host and every node
+     * must read and invalidate the same entries. InstallationHash=auto takes the site name (one per siteaccess), the
+     * installation root (one per document root) and the database host (one per node when nodes reach the database
+     * through different addresses), so it cannot be used here. In order: FileHandlerHash when set, a fixed
+     * InstallationHash, else the hash of the database name and the var directory.
+     *
+     * @param string $fileHandlerHash valkeycache.ini [ValkeyCacheSettings] FileHandlerHash ('auto' or empty: derived)
+     * @param string $installationHash valkeycache.ini [ValkeyCacheSettings] InstallationHash
+     * @param string $database site.ini [DatabaseSettings] Database
+     * @param string $varDir site.ini [FileSettings] VarDir
+     * @return string
+     */
+    public static function fileHandlerHash( $fileHandlerHash, $installationHash, $database, $varDir )
+    {
+        $fileHandlerHash = trim( (string)$fileHandlerHash );
+        if ( $fileHandlerHash !== '' && $fileHandlerHash !== 'auto' )
+            return $fileHandlerHash;
+        $installationHash = trim( (string)$installationHash );
+        if ( $installationHash !== '' && $installationHash !== 'auto' )
+            return $installationHash;
+        return sevenxValkeyCacheBlock::installationHash( '', '', $database, '', trim( (string)$varDir, '/' ) );
     }
 
     /** Marks Valkey down for the request and logs once */

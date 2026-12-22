@@ -44,6 +44,15 @@ LockTTL=30
 # Lifetime in seconds of an entry of the cache cluster file handler
 # (sevenxValkeyClusterFileHandler, 1.0.2.16), renewed on every write.
 FileTTL=604800
+# The hash of the cluster file handler's keys and of the expiry store
+# (sevenxValkeyExpiryStorage), 1.0.2.18. Their caches and expiry timestamps belong
+# to the whole installation, as its var directory does: every siteaccess, host and
+# node must share them. auto: a fixed InstallationHash when one is set, else the
+# hash of the database name and the var directory (InstallationHash=auto differs
+# per siteaccess, document root and database host, so a publish in the
+# administration would not reach the front siteaccesses). Set a fixed string when
+# two installations with the same database name and var directory share one Valkey.
+FileHandlerHash=auto
 
 # How long, in milliseconds, a request waits for a cache entry that another request is generating before it
 # generates the entry itself, and the pause between two looks. Keep the wait short: requests that wait on each other
