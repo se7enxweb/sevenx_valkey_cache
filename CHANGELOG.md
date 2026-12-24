@@ -3,7 +3,7 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
-## Unreleased
+## 1.0.2.19 (2026-12-23)
 
 - Updated: `{valkey-block}` and the cluster file handler ask the kernel's cache guard before they store
   (`expCacheStoreGuard::allowStore()`, Exponential 6.0.15, site.ini `[DegradedRenderSettings]`). A block rendered
