@@ -3,6 +3,15 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## Unreleased
+
+- Updated: `{valkey-block}` and the cluster file handler ask the kernel's cache guard before they store
+  (`expCacheStoreGuard::allowStore()`, Exponential 6.0.15, site.ini `[DegradedRenderSettings]`). A block rendered
+  while the database failed the request may miss parts (a fetch that failed returns an empty list); it is shown once
+  and no longer kept in Valkey for its whole lifetime. The generation lock of a refused block is released at once.
+  `sevenxValkeyClusterFileHandler::storeCache()` no longer pushes the local file to Valkey when the kernel refused
+  the store. On a kernel without the guard nothing changes.
+
 ## 1.0.2.18 (2026-12-22)
 
 - Fixed: the cluster file handler (sevenxValkeyClusterFileHandler) and the expiry store (sevenxValkeyExpiryStorage)

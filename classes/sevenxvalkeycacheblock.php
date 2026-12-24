@@ -764,6 +764,59 @@ class sevenxValkeyCacheBlock
     }
 
     /**
+     * Stores the output of a {valkey-block}, unless the kernel's cache guard refuses it: a block rendered while the
+     * database failed the request may miss parts (a fetch that failed returns an empty list), and stored it would be
+     * served for its whole lifetime after the database is healthy again. A refused block is shown once and not kept;
+     * the generation lock this request holds for it is released, so other requests do not wait for its TTL.
+     *
+     * The guard is expCacheStoreGuard::allowStore() (Exponential 6.0.15, site.ini [DegradedRenderSettings]
+     * StoreOnDatabaseError and RefuseEmptyCacheBlock). On a kernel without it, the block is always stored.
+     *
+     * @param mixed $cacheKeys    Cache key identifier.
+     * @param string $content     The rendered block.
+     * @param int|null $ttl       TTL in seconds, null uses DefaultTTL.
+     * @param int   $subTreeExpiry Node id used as subtree expiry index.
+     * @param int   $nodeExpiry    Node id used as node expiry index.
+     * @return bool whether the block was stored
+     */
+    public function putBlock( $cacheKeys, $content, $ttl = null, $subTreeExpiry = 0, $nodeExpiry = 0 )
+    {
+        $this->forRequest();
+        if ( !$this->enabled )
+            return false;
+
+        $key = $this->cacheKeysToKey( $cacheKeys );
+        if ( self::storeAllowed( 'valkey-block ' . $key, 'template-block', $content ) )
+            return $this->put( $cacheKeys, $content, $ttl, $subTreeExpiry, $nodeExpiry );
+
+        $locks = $this->takeHeldLocksOf( array( $key ) );
+        if ( $locks )
+        {
+            $this->call( 'unlock', function () use ( $locks ) {
+                $this->releaseLocks( $locks );
+                return true;
+            }, false );
+        }
+        return false;
+    }
+
+    /**
+     * Whether the kernel's cache guard lets $data be stored under $name (expCacheStoreGuard::allowStore()); true on a
+     * kernel without the guard.
+     *
+     * @param string $name what is stored, for the warning the guard writes
+     * @param string|false $scope the scope of the data ('template-block', ...)
+     * @param mixed $data
+     * @return bool
+     */
+    public static function storeAllowed( $name, $scope, $data )
+    {
+        if ( !class_exists( 'expCacheStoreGuard' ) )
+            return true;
+        return (bool) expCacheStoreGuard::allowStore( $name, $scope, $data );
+    }
+
+    /**
      * Purge a single cache entry by its key identifier.
      */
     public function purge( $cacheKeys )

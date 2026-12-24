@@ -472,10 +472,34 @@ class sevenxValkeyClusterFileHandler extends eZFSFileHandler
     {
         $result = parent::storeCache( $fileData, $storeCache );
         $store = $storeCache && !( is_array( $fileData ) && isset( $fileData['store'] ) && !$fileData['store'] );
+        // What the kernel refused to store (rendered while the database failed the request, or a blank cache-block,
+        // expCacheStoreGuard) is not pushed either: the local file is then the previous copy, not this output.
+        if ( $store && !self::storeAllowedFor( $this->filePath, $fileData ) )
+            $store = false;
         if ( $store && file_exists( $this->filePath ) )
             self::push( $this->filePath, is_array( $fileData ) && isset( $fileData['datatype'] ) ? $fileData['datatype'] : false );
         $this->releaseLock();
         return $result;
+    }
+
+    /**
+     * Whether the kernel's cache guard lets the data a storeCache() callback returned be stored for $path
+     * (expCacheStoreGuard::allowStore(), asked with what the kernel's own handler asks it); true on a kernel without
+     * the guard, and when there is no data.
+     *
+     * @param string $path
+     * @param mixed $fileData what the write callback returned
+     * @return bool
+     */
+    public static function storeAllowedFor( $path, $fileData )
+    {
+        if ( !is_array( $fileData ) || !class_exists( 'expCacheStoreGuard' ) )
+            return true;
+        $data = isset( $fileData['binarydata'] ) ? $fileData['binarydata'] : ( isset( $fileData['content'] ) ? $fileData['content'] : null );
+        if ( $data === null )
+            return true;
+        $scope = isset( $fileData['scope'] ) ? $fileData['scope'] : false;
+        return (bool) expCacheStoreGuard::allowStore( $path, $scope, $data );
     }
 
     function fileCopy( $srcPath, $dstPath )

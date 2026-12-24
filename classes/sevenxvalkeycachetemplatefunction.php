@@ -145,7 +145,7 @@ class sevenxValkeyCacheTemplateFunction
         $newNodes[] = eZTemplateNodeTool::createSpacingDecreaseNode( 4 );
         $newNodes[] = eZTemplateNodeTool::createAssignFromOutputVariableNode( "valkeyCachedText_{$placementHash}", array( 'spacing' => 4 ) );
 
-        $code = $cacheBlockVar . "->put( " . $cacheKeysVar . ", " . $cachedTextVar . ", " . $ttlCode . ", " . $subTreeExpiryCode . ", " . $nodeExpiryCode . " );\n";
+        $code = $cacheBlockVar . "->putBlock( " . $cacheKeysVar . ", " . $cachedTextVar . ", " . $ttlCode . ", " . $subTreeExpiryCode . ", " . $nodeExpiryCode . " );\n";
         $newNodes[] = eZTemplateNodeTool::createCodePieceNode( $code, array( 'spacing' => 4 ) );
         $newNodes[] = eZTemplateNodeTool::createOutputVariableDecreaseNode( array( 'spacing' => 4 ) );
         $newNodes[] = eZTemplateNodeTool::createWriteToOutputVariableNode( "valkeyCachedText_{$placementHash}", array( 'spacing' => 4 ) );
@@ -240,7 +240,7 @@ class sevenxValkeyCacheTemplateFunction
         if ( $content === false )
         {
             $text = $this->processChildren( $tpl, $functionChildren, $rootNamespace, $currentNamespace );
-            $cache->put( $cacheKeysData, $text, $expiry, $subtreeExpiry, $nodeExpiry );
+            $cache->putBlock( $cacheKeysData, $text, $expiry, $subtreeExpiry, $nodeExpiry );
             $textElements[] = $text;
         }
         else
