@@ -3,6 +3,11 @@
 Earlier versions are described in their GitHub releases:
 https://github.com/se7enxweb/sevenx_valkey_cache/releases
 
+## Unreleased
+
+- Added: `sevenxValkeyClusterFileHandler::disconnect()` closes the connection before a process forks
+  (`eZClusterFileHandler::preFork()`), so that no two processes share it.
+
 ## 1.0.2.19 (2026-12-23)
 
 - Updated: `{valkey-block}` and the cluster file handler ask the kernel's cache guard before they store

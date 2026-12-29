@@ -71,6 +71,26 @@ class sevenxValkeyClusterFileHandler extends eZFSFileHandler
         self::$stateRequest = null;
     }
 
+    /**
+     * Closes the connection, for a process that is about to fork (eZClusterFileHandler::preFork(), the Velocity
+     * warm-up): each forked process opens its own on its next use.
+     */
+    public function disconnect()
+    {
+        if ( is_object( self::$redis ) && method_exists( self::$redis, 'close' ) )
+        {
+            try
+            {
+                self::$redis->close();
+            }
+            catch ( Throwable $e )
+            {
+                // the server had already closed it
+            }
+        }
+        self::resetState();
+    }
+
     /** @return object|null the connection, null when Valkey cannot be reached in this request */
     public static function redis()
     {
